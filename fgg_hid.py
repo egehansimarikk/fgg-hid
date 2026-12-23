@@ -14,6 +14,7 @@ Bağımlılık: yalnızca sistemdeki libhidapi-hidraw (Debian/Ubuntu: libhidapi-
     ./fgg_hid.py keycolor all=000000 w,a,s,d=00ff00   tuş başına renk (efekt 17'de görünür)
     ./fgg_hid.py travel w --press 0.4 --release 0.2 --rt on --rt-press 0.2 --rt-release 0.2   (mm)
     ./fgg_hid.py socd a d     Snap Tap: son basılan kazanır (--priority last|neutral|first|second, --off)
+    ./fgg_hid.py map caps esc tuş atama (--layer fn, --reset); yalnız "map" değişenleri listeler
     ./fgg_hid.py macro set 1 lctrl+c 100ms lctrl+v    makro yaz; macro bind caps 1 ile tuşa bağla
     ./fgg_hid.py profile 2    profil, 1-3
     ./fgg_hid.py polling 8k   polling rate, 1k|2k|4k|8k
@@ -52,7 +53,8 @@ GET_DEVICE_INFO, GET_FUNCTION, GET_DEFAULT_KEYS, GET_KEYS = 0x12, 0x14, 0x16, 0x
 GET_SN, GET_DEFAULT_FUNCTION, GET_PROFILE, GET_FN_KEYS = 0x22, 0x23, 0x30, 0x33
 GET_TRAVEL, GET_ADVANCED, GET_FIRMWARE, GET_COLORS = 0x38, 0x3A, 0xB0, 0x19
 GET_MACROS, SET_MACROS = 0x1B, 0x1C
-READ_COMMANDS = {GET_DEVICE_INFO, GET_FUNCTION, GET_DEFAULT_KEYS, GET_KEYS, GET_SN, GET_DEFAULT_FUNCTION,
+GET_DEFAULT_FN_KEYS, GET_FN_LOCKS = 0x32, 0x35
+READ_COMMANDS = {GET_DEFAULT_FN_KEYS, GET_FN_LOCKS, GET_DEVICE_INFO, GET_FUNCTION, GET_DEFAULT_KEYS, GET_KEYS, GET_SN, GET_DEFAULT_FUNCTION,
                  GET_PROFILE, GET_FN_KEYS, GET_TRAVEL, GET_ADVANCED, GET_FIRMWARE, GET_COLORS, GET_MACROS}
 
 SET_FUNCTION, SET_KEYS, SET_PROFILE, SET_TRAVEL, SET_ADVANCED, SET_COLORS = 0x15, 0x18, 0x31, 0x39, 0x3B, 0x1A
@@ -78,6 +80,8 @@ EFFECTS = ("dalga", "bulut", "neon", "girdap", "çiçek", "uçuş", "yağmur", "
            "dalgacık", "lazer", "tek nokta", "yayılma", "tarama", "geçiş", "özel", "kapalı")
 POLLING_BYTE, POLLING = 45, {"8k": 0, "4k": 1, "2k": 2, "1k": 3}
 PERFORMANCE_BYTE, RT_STEP_MM = 63, {0: 0.001, 1: 0.005, 2: 0.01, 3: 0.02}
+LAYERS = {"main": ("keys", GET_DEFAULT_KEYS), "fn": ("fn_keys", GET_DEFAULT_FN_KEYS)}
+FN_KEY, FN_LOCKS_BYTES = b"\x60\x01\x00", 256
 DYNAMIC_LIGHTING_BYTE = 57        # değişince klavye yeniden bağlanır
 CUSTOM_EFFECT = 17
 SOCD, RS, SOCD_PRIORITY = 0x83, 0x84, {"last": 0, "neutral": 1, "first": 2, "second": 3}
@@ -313,7 +317,55 @@ KEYS |= {n: (0, 0x28 + i) for i, n in enumerate(("enter", "esc", "backspace", "t
 KEYS |= {n: (0, 0x33 + i) for i, n in enumerate((";", "'", "`", ",", ".", "/", "caps"))}
 KEYS |= {f"f{i + 1}": (0, 0x3A + i) for i in range(12)}
 KEYS |= {n: (1 << i, 0) for i, n in enumerate(("lctrl", "lshift", "lalt", "lwin", "rctrl", "rshift", "ralt", "rwin"))}
-KEYS |= {"menu": (0, 0x65), "capslock": KEYS["caps"]}
+KEYS |= {n: (0, 0x46 + i) for i, n in enumerate(("prtsc", "scrolllock", "pause", "insert", "home", "pgup", "delete", "end", "pgdn",
+                                                 "right", "left", "down", "up", "numlock", "numslash", "numstar", "numminus",
+                                                 "numplus", "numenter"))}
+KEYS |= {f"num{(i + 1) % 10}": (0, 0x59 + i) for i in range(10)}
+KEYS |= {"numdot": (0, 0x63), "iso": (0, 0x64), "menu": (0, 0x65), "capslock": KEYS["caps"]}
+
+# Tuşa atanabilen, klavye tuşu olmayan işler. Firmware işlevlerinden (60/62) yalnız bu klavyenin fabrika Fn katmanındakiler var.
+ACTIONS = {name: bytes.fromhex(code) for name, code in {
+    "none": "100000",
+    "vol+": "20e900", "vol-": "20ea00", "mute": "20e200", "play": "20cd00", "stop": "20b700", "prev": "20b600", "next": "20b500",
+    "media": "208301", "screen+": "206f00", "screen-": "207000", "www": "202302", "refresh": "202702", "www-stop": "202602",
+    "back": "202402", "forward": "202502", "favorites": "202a02", "search": "202102", "computer": "209401", "calc": "209201", "mail": "208a01",
+    "power": "300100", "sleep": "300200", "wake": "300400",
+    "mouse-left": "400100", "mouse-right": "400200", "mouse-middle": "400400", "mouse-back": "400800", "mouse-forward": "401000",
+    "winlock": "600400", "wasd-swap": "620700", "nkro": "627600", "light+": "602100", "light-": "602200", "light-off": "602b00",
+    "speed+": "602400", "speed-": "602500", "effect-next": "602c00", "effect-prev": "607300", "color-next": "602a00", "color-prev": "607400",
+    "profile1": "626d00", "profile2": "626e00", "profile3": "626f00", "launcher": "607700"}.items()}
+
+
+def parse_action(text):
+    """"esc", "lctrl+c", "vol+" gibi bir işi tuş haritasındaki üçlüye çevirir."""
+    name = text.lower()
+    if name in ACTIONS:
+        return ACTIONS[name]
+    if name in KEYS:
+        return bytes((0x10, *KEYS[name]))
+    *modifiers, last = name.split("+")
+    if modifiers and all(KEYS.get(m, (0, 0))[0] for m in modifiers) and KEYS.get(last, (0, 0))[1]:
+        mask = 0
+        for m in modifiers:
+            mask |= KEYS[m][0]
+        return bytes((0x70, mask, KEYS[last][1]))
+    raise ProtocolError(f"{text!r}: tuş, modifier+tuş (ör. lctrl+c) ya da şunlardan biri olmalı: " + " ".join(ACTIONS))
+
+
+def action_text(triplet):
+    """parse_action'ın tersi; makro ve gelişmiş tuşlar için açıklama, tanınmayan kodlar için ham byte'lar."""
+    triplet = bytes(triplet)
+    if name := next((n for n, t in ACTIONS.items() if t == triplet), None):
+        return name
+    if triplet[0] == 0x10 and (name := key_name(*triplet[1:])):
+        return name
+    if triplet[0] == 0x70 and triplet[1] and (name := key_name(0, triplet[2])):
+        return "+".join([n for n, (mask, _) in KEYS.items() if mask & triplet[1]] + [name])
+    if triplet == FN_KEY:
+        return "fn"
+    if triplet[0] in (MACRO, MACRO_COUNTED):
+        return binding_text(triplet)
+    return ADVANCED.get(triplet[0]) or triplet.hex(" ")
 
 
 def find_slot(default_keys, name):
@@ -735,10 +787,57 @@ def clear_macro(kb, info, number, backups):
     return replace_macro(kb, info, number, [], f"M{number} silindi", backups)
 
 
-def bind_macro(kb, info, key, number, backups, mode="once", count=None):
-    """Ana katmandaki tuşa makro atar; sayı verilirse o kadar kez çalar, yoksa kipe göre durur."""
-    default, old = (kb.read(c, info["keymap_bytes"]) for c in (GET_DEFAULT_KEYS, GET_KEYS))
-    start, slot = find_slot(default, key) * 3, macro_slot(number)
+def editable_key(kb, info, key, layer):
+    """(varsayılan katman, şimdiki katman, tuşun byte ofseti); Fn tuşunu ve klavyenin kilitlediği Fn yerlerini reddeder."""
+    area, default_cmd = LAYERS[layer]
+    main = kb.read(GET_DEFAULT_KEYS, info["keymap_bytes"])
+    if key.lower() == "fn":
+        raise ProtocolError("Fn tuşunun görevi değiştirilemez")
+    slot = find_slot(main, key)
+    default = main if layer == "main" else kb.read(default_cmd, info["keymap_bytes"])
+    if layer == "fn" and slot in fn_locks(kb):
+        raise ProtocolError(f"Fn+{key} klavyede kilitli, değiştirilemez")
+    return default, read_area(kb, info, area), slot * 3
+
+
+def fn_locks(kb):
+    """Fn katmanında klavyenin kilitlediği slotlar."""
+    locks = kb.read(GET_FN_LOCKS, FN_LOCKS_BYTES)
+    return {locks[i] for i in range(0, len(locks), 4) if locks[i:i + 4] != b"\xff" * 4}
+
+
+def set_keys(kb, info, assignments, backups, layer="main"):
+    """Tuşlara iş atar: {tuş: parse_action metni ya da varsayılan için None}. Diğer tuşlar aynen kalır."""
+    area, new, labels = LAYERS[layer][0], None, []
+    for key, action in assignments.items():
+        default, old, start = editable_key(kb, info, key, layer)
+        new = bytearray(old) if new is None else new
+        if old[start] in ADVANCED:
+            raise ProtocolError(f"{key} üzerinde {ADVANCED[old[start]]} var, önce onu kaldırın")
+        new[start:start + 3] = default[start:start + 3] if action is None else parse_action(action)
+        labels.append(("Fn+" if layer == "fn" else "") + f"{key} -> " + action_text(new[start:start + 3]))
+    if new is None:
+        raise ProtocolError("atanacak bir tuş verin")
+    return commit(kb, info, ", ".join(labels), [(area, old, bytes(new))], backups)
+
+
+def show_keymap(kb, info):
+    """Varsayılandan farklı atamalar."""
+    main, found = kb.read(GET_DEFAULT_KEYS, info["keymap_bytes"]), []
+    for layer, (area, default_cmd) in LAYERS.items():
+        default, now = kb.read(default_cmd, info["keymap_bytes"]), read_area(kb, info, area)
+        for slot in key_slots(main):
+            cut = slice(slot * 3, slot * 3 + 3)
+            if now[cut] != default[cut]:
+                name = key_name(*main[cut][1:]) or f"slot {slot}"
+                found.append((("Fn+" if layer == "fn" else "") + name, f"{action_text(now[cut])}  (varsayılan: {action_text(default[cut])})"))
+    show("değiştirilmiş tuşlar", found or [("yok", "")])
+
+
+def bind_macro(kb, info, key, number, backups, mode="once", count=None, layer="main"):
+    """Tuşa makro atar; sayı verilirse o kadar kez çalar, yoksa kipe göre durur."""
+    default, old, start = editable_key(kb, info, key, layer)
+    slot = macro_slot(number)
     if old[start] not in (MACRO, MACRO_COUNTED) and old[start:start + 3] != default[start:start + 3]:
         raise ProtocolError(f"{key} zaten başka bir işleve atanmış, önce onu kaldırın")
     if count is not None and not 1 <= count <= 255:
@@ -746,15 +845,14 @@ def bind_macro(kb, info, key, number, backups, mode="once", count=None):
     if not parse_macros(read_area(kb, info, "macros"))[slot]:
         raise ProtocolError(f"M{number} boş, önce: macro set {number} …")
     triplet = bytes((MACRO, slot, MACRO_MODES[mode]) if count is None else (MACRO_COUNTED, slot, count))
-    return commit(kb, info, f"{key} -> {binding_text(triplet)}", [("keys", old, old[:start] + triplet + old[start + 3:])], backups)
+    return commit(kb, info, f"{key} -> {binding_text(triplet)}", [(LAYERS[layer][0], old, old[:start] + triplet + old[start + 3:])], backups)
 
 
-def unbind_macro(kb, info, key, backups):
-    default, old = (kb.read(c, info["keymap_bytes"]) for c in (GET_DEFAULT_KEYS, GET_KEYS))
-    start = find_slot(default, key) * 3
+def unbind_macro(kb, info, key, backups, layer="main"):
+    default, old, start = editable_key(kb, info, key, layer)
     if old[start] not in (MACRO, MACRO_COUNTED):
         raise ProtocolError(f"{key} bir makroya bağlı değil")
-    return commit(kb, info, f"{key} varsayılana döndü", [("keys", old, old[:start] + default[start:start + 3] + old[start + 3:])], backups)
+    return commit(kb, info, f"{key} varsayılana döndü", [(LAYERS[layer][0], old, old[:start] + default[start:start + 3] + old[start + 3:])], backups)
 
 
 def show_macros(kb, info):
@@ -789,7 +887,7 @@ def set_key_colors(kb, info, assignments, backups):
             if name.lower() == "all":
                 slots = key_slots(default)
             elif name.lower() == "fn":
-                slots = [i for i in key_slots(default) if default[i * 3:i * 3 + 3] == b"\x60\x01\x00"]
+                slots = [i for i in key_slots(default) if default[i * 3:i * 3 + 3] == FN_KEY]
             else:
                 slots = [find_slot(default, name)]
             for slot in slots:
@@ -864,10 +962,9 @@ def restore(kb, info, which, backups):
     if "keys" in after or "advanced" in after:
         keys, area = (after.get(n) or read_area(kb, info, n) for n in ("keys", "advanced"))
         advanced_groups(keys, area)
-    if "keys" in after or "macros" in after:
-        now = {n: read_area(kb, info, n) for n in ("keys", "macros")}
-        fn = kb.read(GET_FN_KEYS, info["keymap_bytes"])
-        broken = lambda areas: empty_bindings(areas["keys"] + fn, areas["macros"])
+    if {"keys", "fn_keys", "macros"} & after.keys():
+        now = {n: read_area(kb, info, n) for n in ("keys", "fn_keys", "macros")}
+        broken = lambda areas: empty_bindings(areas["keys"] + areas["fn_keys"], areas["macros"])
         if broken(now | after) - broken(now):
             raise ProtocolError("bu yedek bir tuşu boş bir makroya bağlı bırakır; önce tuşu ayırın (macro unbind) ya da makroyu yükleyin")
     return commit(kb, info, f"yedek {backup.id} ({'+'.join(sorted(backup.files))})", steps, backups)
@@ -912,6 +1009,11 @@ def parse_args():
     for name in ("press", "release", "rt-press", "rt-release"):
         p.add_argument(f"--{name}", type=float, metavar="MM")
     p.add_argument("--rt", choices=("on", "off"))
+    p = add("map", "tuşa başka bir iş ata; tuş verilmezse değiştirilmiş tuşları göster")
+    p.add_argument("key", nargs="?")
+    p.add_argument("action", nargs="?", metavar="İŞ", help="esc | lctrl+c | " + " | ".join(ACTIONS))
+    p.add_argument("--layer", choices=LAYERS, default="main", help="fn: Fn basılıyken geçerli katman")
+    p.add_argument("--reset", action="store_true", help="tuşu varsayılanına döndür")
     p = add("socd", "iki tuş için SOCD (Snap Tap)")
     p.add_argument("key_a")
     p.add_argument("key_b")
@@ -926,14 +1028,17 @@ def parse_args():
     m.add_argument("words", nargs="+", metavar="ADIM", help="a | lctrl+c | a:down | a:up | 50ms (önceki olaydan sonra bekle)")
     m.add_argument("--delay", type=int, default=20, metavar="MS", help="süre verilmeyen olaylardan sonraki bekleme, varsayılan 20")
     sub_add("clear", "makroyu sil").add_argument("number", type=int, metavar="NO")
-    m = sub_add("bind", "ana katmandaki tuşa makro ata")
+    m = sub_add("bind", "tuşa makro ata")
     m.add_argument("key")
     m.add_argument("number", type=int, metavar="NO")
+    m.add_argument("--layer", choices=LAYERS, default="main")
     how = m.add_mutually_exclusive_group()
     how.add_argument("--mode", choices=MACRO_MODES, default="once", help="once: bir kez; hold: basılıyken döner, bırakınca turu bitirir; "
                      "toggle: bir basış başlatır, ikincisi durdurur; hold-cut: basılıyken döner, bırakınca hemen durur")
     how.add_argument("--count", type=int, metavar="N", help="her basışta N kez çal, 1-255")
-    sub_add("unbind", "tuşu varsayılanına döndür").add_argument("key")
+    m = sub_add("unbind", "tuşu varsayılanına döndür")
+    m.add_argument("key")
+    m.add_argument("--layer", choices=LAYERS, default="main")
     return ap.parse_args()
 
 
@@ -953,15 +1058,21 @@ def run(kb, info, a):
     elif a.command == "travel":
         return set_travel(kb, info, a.key, backups, press=a.press, release=a.release, rt=None if a.rt is None else a.rt == "on",
                    rt_press=a.rt_press, rt_release=a.rt_release)
+    elif a.command == "map":
+        if a.key is None:
+            return show_keymap(kb, info)
+        if a.reset == (a.action is not None):
+            raise ProtocolError("bir iş ya da --reset verin, ör. map caps esc")
+        return set_keys(kb, info, {a.key: a.action}, backups, a.layer)
     elif a.command == "macro":
         if a.action == "set":
             return set_macro(kb, info, a.number, a.words, backups, a.delay)
         elif a.action == "clear":
             return clear_macro(kb, info, a.number, backups)
         elif a.action == "bind":
-            return bind_macro(kb, info, a.key, a.number, backups, a.mode, a.count)
+            return bind_macro(kb, info, a.key, a.number, backups, a.mode, a.count, a.layer)
         elif a.action == "unbind":
-            return unbind_macro(kb, info, a.key, backups)
+            return unbind_macro(kb, info, a.key, backups, a.layer)
         else:
             show_macros(kb, info)
     elif a.command == "socd":

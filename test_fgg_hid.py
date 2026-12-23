@@ -28,6 +28,13 @@ def keymap():
     return m
 
 
+def fn_keymap():
+    m = bytearray(384)
+    for slot, triplet in {CAPS: "100039", A: "602200", S: "602c00", D: "600400", FN: "600100"}.items():
+        m[slot * 3:slot * 3 + 3] = bytes.fromhex(triplet)
+    return m
+
+
 class FakeKeyboard(f.Keyboard):
     """Çerçeveleri hidapi yerine bellekteki alanlara uygular."""
     AREAS = {0x15: 0x14, 0x18: 0x17, 0x31: 0x30, 0x39: 0x38, 0x3B: 0x3A, 0x1A: 0x19, 0x1C: 0x1B, 0x34: 0x33}   # yazma -> okuma komutu
@@ -35,7 +42,8 @@ class FakeKeyboard(f.Keyboard):
     def __init__(self, corrupt=None, fail_on=None):
         self.areas = {0x14: bytearray(FUNCTION), 0x16: keymap(), 0x17: keymap(), 0x30: bytearray(64),
                       0x38: bytearray(SLOT * 128), 0x3A: bytearray(1024), 0x19: bytearray(b"\x01\x02\x03" * 128),
-                      0x1B: bytearray(2048), 0x33: bytearray(384)}
+                      0x1B: bytearray(2048), 0x32: fn_keymap(), 0x33: fn_keymap(),
+                      0x35: bytearray([D, 0x60, 0x04, 0x00] + [0xFF] * 252)}
         self.frames, self.corrupt, self.fail_on = [], corrupt, fail_on     # hatalar yalnız bir kez olur
 
     def _transact(self, frame, timeout):
@@ -320,6 +328,78 @@ class SetSocd(WriteCase):
             self.assertEqual(kb.snapshot(), before)
 
 
+class KeyMap(WriteCase):
+    def map(self, changes, layer="main"):
+        return f.set_keys(self.kb, INFO, changes, self.backups, layer=layer)
+
+    def triplet(self, slot, area=0x17):
+        return self.kb.areas[area][slot * 3:slot * 3 + 3].hex()
+
+    def test_actions_match_the_app_codes(self):
+        for text, want in (("esc", "100029"), ("lctrl", "100100"), ("rwin", "108000"), ("left", "100050"), ("prtsc", "100046"), ("num0", "100062"),
+                           ("vol+", "20e900"), ("play", "20cd00"), ("calc", "209201"), ("sleep", "300200"), ("mouse-forward", "401000"),
+                           ("lctrl+c", "700106"), ("LCtrl+LShift+esc", "700329"), ("lctrl+=", "70012e"), ("winlock", "600400"), ("profile2", "626e00")):
+            self.assertEqual(f.parse_action(text).hex(), want, text)
+
+    def test_unknown_or_ambiguous_actions_are_refused(self):
+        for text in ("", "yok", "a+b", "lctrl+", "+a", "lctrl+lshift", "vol+x", "lctrl+vol+", "fn", "reset"):
+            with self.subTest(text), self.assertRaises(f.ProtocolError):
+                f.parse_action(text)
+
+    def test_text_of_every_action_can_be_typed_back(self):
+        for triplet in list(f.ACTIONS.values()) + [bytes.fromhex("700329")]:
+            self.assertEqual(f.parse_action(f.action_text(triplet)), triplet)
+        self.assertEqual(f.action_text(bytes.fromhex("20 01 20")), "20 01 20")          # tanınmayan kod ham gösterilir
+
+    def test_only_the_named_keys_of_that_layer_change(self):
+        for layer, area in (("main", 0x17), ("fn", 0x33)):
+            before = self.kb.snapshot()
+            self.map({"caps": "esc", "a": "vol+"}, layer)
+            after = self.kb.snapshot()
+            self.assertEqual({k for k in before if before[k] != after[k]}, {area})
+            self.assertEqual({i // 3 for i, _, _ in f.changes(before[area], after[area])}, {CAPS, A})
+            self.assertEqual((self.triplet(CAPS, area), self.triplet(A, area)), ("100029", "20e900"))
+
+    def test_reset_returns_the_default_of_that_layer(self):
+        before = self.kb.snapshot()
+        for layer in ("main", "fn"):
+            self.map({"a": "esc"}, layer)
+            self.map({"a": None}, layer)
+        self.assertEqual(self.kb.snapshot(), before)
+
+    def test_fn_key_and_locked_fn_slots_are_refused(self):
+        self.assertRefused(f.set_keys, {"fn": "a"})
+        self.assertRefused(lambda kb, info, backups: f.set_keys(kb, info, {"caps": "a", "fn": "a"}, backups, layer="fn"))
+        self.assertRefused(lambda kb, info, backups: f.set_keys(kb, info, {"d": "a"}, backups, layer="fn"))
+        self.map({"d": "a"})                                      # kilit yalnız Fn katmanında
+
+    def test_advanced_keys_are_not_overwritten_but_macros_are(self):
+        f.set_socd(self.kb, INFO, "a", "d", self.backups)
+        self.kb.frames.clear()
+        for action in ("esc", None):
+            self.assertRefused(f.set_keys, {"a": action})
+        f.set_macro(self.kb, INFO, 1, ["b"], self.backups)
+        f.bind_macro(self.kb, INFO, "caps", 1, self.backups)
+        self.map({"caps": "esc"})
+        self.assertEqual(self.triplet(CAPS), "100029")
+
+    def test_macro_on_the_fn_layer(self):
+        f.set_macro(self.kb, INFO, 1, ["b"], self.backups)
+        before = self.kb.snapshot()
+        f.bind_macro(self.kb, INFO, "a", 1, self.backups, mode="hold", layer="fn")
+        self.assertEqual((self.triplet(A, 0x33), self.triplet(A)), ("500001", "100004"))
+        f.unbind_macro(self.kb, INFO, "a", self.backups, layer="fn")
+        self.assertEqual(self.kb.snapshot(), before)
+        self.kb.frames.clear()
+        self.assertRefused(lambda kb, info, backups: f.bind_macro(kb, info, "d", 1, backups, layer="fn"))
+
+    def test_fn_layer_can_be_restored(self):
+        before = self.kb.snapshot()
+        self.map({"a": "esc"}, "fn")
+        f.restore(self.kb, INFO, "1", self.backups)
+        self.assertEqual(self.kb.snapshot(), before)
+
+
 class ProfileAndPolling(WriteCase):
     def test_profile_is_one_based_and_one_byte(self):
         f.set_profile(self.kb, INFO, "3", self.backups)
@@ -463,7 +543,7 @@ class Macro(WriteCase):
         self.kb.frames.clear()
         self.assertIn("caps", self.assertRefused(f.clear_macro, 1))
         f.unbind_macro(self.kb, INFO, "caps", self.backups)
-        self.kb.areas[0x33][D * 3:D * 3 + 3] = bytes.fromhex("510001")    # Fn katmanı
+        self.kb.areas[0x33][D * 3:D * 3 + 3] = bytes.fromhex("510001")
         self.kb.frames.clear()
         self.assertIn("Fn+d", self.assertRefused(f.clear_macro, 1))
 
