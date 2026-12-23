@@ -15,6 +15,7 @@ Bağımlılık: yalnızca sistemdeki libhidapi-hidraw (Debian/Ubuntu: libhidapi-
     ./fgg_hid.py travel w --press 0.4 --release 0.2 --rt on --rt-press 0.2 --rt-release 0.2   (mm)
     ./fgg_hid.py socd a d     Snap Tap: son basılan kazanır (--priority last|neutral|first|second, --off)
     ./fgg_hid.py map caps esc tuş atama (--layer fn, --reset); yalnız "map" değişenleri listeler
+    ./fgg_hid.py mt caps --tap esc --hold lctrl    gelişmiş tuşlar: mt, tgl, end, rs, dks; listesi: advanced
     ./fgg_hid.py macro set 1 lctrl+c 100ms lctrl+v    makro yaz; macro bind caps 1 ile tuşa bağla
     ./fgg_hid.py profile 2    profil, 1-3
     ./fgg_hid.py polling 8k   polling rate, 1k|2k|4k|8k
@@ -84,7 +85,10 @@ LAYERS = {"main": ("keys", GET_DEFAULT_KEYS), "fn": ("fn_keys", GET_DEFAULT_FN_K
 FN_KEY, FN_LOCKS_BYTES = b"\x60\x01\x00", 256
 DYNAMIC_LIGHTING_BYTE = 57        # değişince klavye yeniden bağlanır
 CUSTOM_EFFECT = 17
-SOCD, RS, SOCD_PRIORITY = 0x83, 0x84, {"last": 0, "neutral": 1, "first": 2, "second": 3}
+DKS, MT, TGL, SOCD, RS, END = 0x80, 0x81, 0x82, 0x83, 0x84, 0x85
+SOCD_PRIORITY = {"last": 0, "neutral": 1, "first": 2, "second": 3}
+ADVANCED_TIME_MAX_MS = 1000                                    # uygulamadaki kaydırıcının sınırı
+DKS_OUTPUTS, DKS_POINTS, DKS_DOWN = 4, 4, 0x8000               # nokta 1, 2 basarken; 3, 4 bırakırken geçilir
 MACRO_SLOTS, MACRO_HEADER = 20, 8                              # uygulama da hep 20 yuva yazar
 MACRO, MACRO_COUNTED = 0x50, 0x51                              # tuş haritasında [tür, yuva, kip ya da tekrar sayısı]
 MACRO_MODES = {"once": 0, "hold": 1, "toggle": 2, "hold-cut": 3}
@@ -379,7 +383,7 @@ def find_slot(default_keys, name):
     raise ProtocolError(f"{name} bu klavyenin ana katmanında yok")
 
 
-ADVANCED = {0x80: "DKS", 0x81: "MT", 0x82: "TGL", 0x83: "SOCD", 0x84: "RS", 0x85: "END"}
+ADVANCED = {DKS: "DKS", MT: "MT", TGL: "TGL", SOCD: "SOCD", RS: "RS", END: "END"}
 
 
 def advanced_record(area, triplet):
@@ -404,6 +408,71 @@ def advanced_groups(keys, area):
         if kind in (SOCD, RS) and set(slots) != {record[2], record[5]}:
             raise ProtocolError(f"slot {slots} ile gösterdikleri çift kaydı uyuşmuyor, dokunulmadı")
     return groups
+
+
+def output_code(name):
+    """Gelişmiş tuş kayıtlarındaki (tür, kod): 1 + HID usage, 2 + modifier maskesi, 3 + fare tuşu."""
+    triplet = parse_action(name)
+    if triplet[0] == 0x10 and any(triplet[1:]):
+        return (1, triplet[2]) if triplet[2] else (2, triplet[1])
+    if triplet[0] == 0x40:
+        return 3, triplet[1]
+    raise ProtocolError(f"{name!r}: gelişmiş tuşlar yalnız klavye ve fare tuşu gönderebilir")
+
+
+def output_name(kind, code):
+    triplet = {1: (0x10, 0, code), 2: (0x10, code, 0), 3: (0x40, code, 0)}.get(kind)
+    return action_text(triplet) if triplet else f"<{kind}/{code:02x}>"
+
+
+def parse_advanced(record, step):
+    """Bir gelişmiş tuş kaydının anlamı; set_* fonksiyonlarının aldığı değerlerle aynı adlar."""
+    kind, pair = record[0], lambda i: output_name(record[i], record[i + 1])
+    try:
+        if kind in (SOCD, RS):
+            out = {"slots": (record[2], record[5]), "keys": (pair(3), pair(6))}
+            if kind == SOCD:
+                out["priority"] = next((n for n, v in SOCD_PRIORITY.items() if v == record[1] >> 4), "?")
+        elif kind == MT:
+            out = {"time": u16(record, 2), "hold": pair(4), "tap": pair(6)}
+        elif kind == END:
+            out = {"time": u16(record, 2), "press": pair(4), "release": pair(6)}
+        elif kind == TGL:
+            out = {"time": u16(record, 2), "key": pair(4)}
+        else:
+            tail = len(record) - 4
+            low, high = u16(record, tail), u16(record, tail + 2)
+            index = {low | DKS_DOWN: 1, high | DKS_DOWN: 2, high: 3, low: 4}
+            outputs, p = [], 4
+            for count in (record[2] & 15, record[2] >> 4, record[3] & 15, record[3] >> 4):
+                if count:
+                    outputs.append((pair(p), [(index[u16(record, q + 2)], index[u16(record, q + 4)]) for q in range(p, p + count * 6, 6)]))
+                    p += count * 6
+            out = {"points": (round(low * step, 4), round(high * step, 4)), "outputs": outputs}
+    except (IndexError, KeyError):
+        raise ProtocolError(f"{ADVANCED[kind]} kaydı tanınmayan bir biçimde: {record.hex(' ')}") from None
+    return {"kind": ADVANCED[kind]} | out
+
+
+def advanced_text(record, step):
+    """Kaydın okunabilir özeti."""
+    try:
+        a = parse_advanced(record, step)
+    except ProtocolError:
+        return record.hex(" ")
+    if a["kind"] == "DKS":
+        spans = lambda s: ",".join(str(i) if i == j else f"{i}-{j}" for i, j in s)
+        return "DKS {}/{} mm ".format(*a["points"]) + " ".join(f"{key}={spans(s)}" for key, s in a["outputs"])
+    return a["kind"] + " " + {"MT": "dokun: {tap}, tut: {hold}, {time} ms", "TGL": "{key}, {time} ms", "END": "bas: {press}, bırak: {release}, {time} ms",
+                              "SOCD": "{keys[0]}+{keys[1]} ({priority})", "RS": "{keys[0]}+{keys[1]}"}[a["kind"]].format(**{"time": 0, "keys": ()} | a)
+
+
+def parse_dks_output(text):
+    """"w=1-4", "space=1,3": tuş ve basılı kaldığı nokta aralıkları; tek sayı o noktada bir dokunuştur."""
+    key, sep, spans = text.rpartition("=")
+    if not key or not re.fullmatch(r"\d(-\d)?(,\d(-\d)?)*", spans):
+        raise ProtocolError(f"{text!r}: tuş=1-4 ya da tuş=1,3 biçiminde olmalı")
+    return key, [(int(span[0]), int(span[-1])) for span in spans.split(",")]
 
 
 def parse_macros(area):
@@ -564,7 +633,7 @@ def dump(kb, info):
             t = parse_travel_slot(s, info["step_mm"])
             line += f"{t['press']:.3f}/{t['release']:.3f} RT={'açık' if t['rt'] else 'kapalı'} {t['rt_press']:.3f}/{t['rt_release']:.3f} ölü={t['bottom_dead']:.3f} sw={t['switch']}"
         if k[0] in ADVANCED:
-            line += f"  {ADVANCED[k[0]]}: {advanced_record(adv, k).hex(' ')}"
+            line += f"  {advanced_text(advanced_record(adv, k), info['step_mm'])}"
         if k[0] in (MACRO, MACRO_COUNTED):
             line += "  makro: " + binding_text(k)
         print(line)
@@ -711,43 +780,124 @@ def set_travel(kb, info, key, backups, **values):
     return commit(kb, info, label, [("travel", old, old[:start] + patched + old[start + size:])], backups)
 
 
-def set_socd(kb, info, key_a, key_b, backups, priority="last", off=False):
-    """Tuş çiftini SOCD kaydına bağlar ya da ayırır; diğer gelişmiş tuşların ofsetlerini yeniden hesaplar."""
-    default, keys = (kb.read(c, info["keymap_bytes"]) for c in (GET_DEFAULT_KEYS, GET_KEYS))
-    area = kb.read(GET_ADVANCED, info["advanced_bytes"])
-    a, b = find_slot(default, key_a), find_slot(default, key_b)
-    if a == b:
-        raise ProtocolError("SOCD için iki farklı tuş gerekir")
-    triplet = lambda m, slot: bytes(m[slot * 3:slot * 3 + 3])
-    groups = advanced_groups(keys, area)
-    pair = next((start for start, (kind, _, slots) in groups.items() if kind == SOCD and set(slots) == {a, b}), None)
-    if pair is not None:
-        del groups[pair]
-    elif off:
-        raise ProtocolError(f"{key_a} ve {key_b} arasında SOCD yok")
-    else:
-        for name, slot in ((key_a, a), (key_b, b)):
-            if triplet(keys, slot) != triplet(default, slot):
-                raise ProtocolError(f"{name} zaten başka bir işleve atanmış, önce onu kaldırın")
-    if not off:
-        # kt, kc: 1 + HID usage ya da 2 + modifier maskesi
-        side = lambda slot: (slot, *((1, default[slot * 3 + 2]) if default[slot * 3 + 2] else (2, default[slot * 3 + 1])))
-        record = bytes((SOCD, SOCD_PRIORITY[priority] << 4 | 6, *side(a), *side(b)))
-        groups[len(area)] = (SOCD, record, [a, b])               # en sona
+def set_advanced(kb, info, label, keys, kind, make_record, backups, off=False):
+    """Tuşlara gelişmiş tuş kaydı bağlar, off ile kaldırır; kalan kayıtların ofsetlerini yeniden hesaplar.
 
-    new_keys, new_area = bytearray(keys), bytearray()
-    for slot in (a, b):
+    make_record, tuşların [slot, tür, kod] üçlülerini alıp kaydı döndürür. kind None ise off her türü kaldırır.
+    """
+    default, now = (kb.read(c, info["keymap_bytes"]) for c in (GET_DEFAULT_KEYS, GET_KEYS))
+    area = kb.read(GET_ADVANCED, info["advanced_bytes"])
+    slots = [find_slot(default, key) for key in keys]
+    if len(set(slots)) != len(slots):
+        raise ProtocolError("iki farklı tuş gerekir")
+    triplet = lambda m, slot: bytes(m[slot * 3:slot * 3 + 3])
+    groups = advanced_groups(now, area)
+    if off and kind is None:                                     # çiftin tek tuşu verilse de çift birlikte kalkar
+        slots = next((g[2] for g in groups.values() if slots[0] in g[2]), slots)
+    same = next((start for start, g in groups.items() if set(g[2]) == set(slots) and (not off or kind in (None, g[0]))), None)
+    if same is not None:
+        del groups[same]
+    elif off:
+        raise ProtocolError(f"{' ve '.join(keys)} üzerinde {ADVANCED.get(kind, 'gelişmiş tuş')} yok")
+    else:
+        for name, slot in zip(keys, slots):
+            if triplet(now, slot) != triplet(default, slot):
+                raise ProtocolError(f"{name} zaten başka bir işleve atanmış ({action_text(triplet(now, slot))}), önce onu kaldırın")
+    if not off:
+        record = make_record([(slot, *((1, default[slot * 3 + 2]) if default[slot * 3 + 2] else (2, default[slot * 3 + 1]))) for slot in slots])
+        groups[len(area)] = (kind, bytes(record), slots)         # en sona
+
+    new_keys, new_area = bytearray(now), bytearray()
+    for slot in slots:
         new_keys[slot * 3:slot * 3 + 3] = triplet(default, slot)
-    for _, (kind, record, slots) in sorted(groups.items()):
-        for slot in slots:
-            new_keys[slot * 3:slot * 3 + 3] = bytes((kind, len(new_area) & 0xFF, len(new_area) >> 8))
+    for _, (group_kind, record, group_slots) in sorted(groups.items()):
+        for slot in group_slots:
+            new_keys[slot * 3:slot * 3 + 3] = bytes((group_kind, len(new_area) & 0xFF, len(new_area) >> 8))
         new_area += record
     if len(new_area) > len(area):
         raise ProtocolError("gelişmiş tuş alanı dolu")
-    return commit(kb, info, f"SOCD {key_a}+{key_b} " + ("kapalı" if off else priority), [
+    return commit(kb, info, label, [
         ("advanced", area, bytes(new_area.ljust(len(area), b"\0"))),
-        ("keys", keys, bytes(new_keys)),
+        ("keys", now, bytes(new_keys)),
     ], backups)
+
+
+def set_socd(kb, info, key_a, key_b, backups, priority="last", off=False):
+    """İki tuş birlikte basılınca hangisinin geçerli olacağı (Snap Tap)."""
+    return set_advanced(kb, info, f"SOCD {key_a}+{key_b} " + ("kapalı" if off else priority), (key_a, key_b), SOCD,
+                        lambda sides: (SOCD, SOCD_PRIORITY[priority] << 4 | 6, *sides[0], *sides[1]), backups, off)
+
+
+def set_rs(kb, info, key_a, key_b, backups, off=False):
+    """Rappy Snappy: iki tuştan daha derine basılan geçerlidir."""
+    return set_advanced(kb, info, f"RS {key_a}+{key_b}" + (" kapalı" if off else ""), (key_a, key_b), RS,
+                        lambda sides: (RS, 6, *sides[0], *sides[1]), backups, off)
+
+
+def advanced_time(ms):
+    if not 0 <= ms <= ADVANCED_TIME_MAX_MS:
+        raise ProtocolError(f"süre 0-{ADVANCED_TIME_MAX_MS} ms arasında olmalı")
+    return ms & 0xFF, ms >> 8
+
+
+def set_mt(kb, info, key, tap, hold, time, backups):
+    """Mod-Tap: kısa basış tap, time ms'den uzun basış hold gönderir."""
+    record = (MT, 6, *advanced_time(time), *output_code(hold), *output_code(tap))
+    return set_advanced(kb, info, f"{key} MT dokun: {tap}, tut: {hold}, {time} ms", (key,), MT, lambda _: record, backups)
+
+
+def set_tgl(kb, info, key, output, time, backups):
+    """Toggle: kısa basış tuşu basılı bırakır, yeniden basınca kalkar."""
+    record = (TGL, 4, *advanced_time(time), *output_code(output))
+    return set_advanced(kb, info, f"{key} TGL {output}, {time} ms", (key,), TGL, lambda _: record, backups)
+
+
+def set_end(kb, info, key, press, release, time, backups):
+    """Basınca bir tuş, bırakınca başka bir tuş gönderir."""
+    record = (END, 6, *advanced_time(time), *output_code(press), *output_code(release))
+    return set_advanced(kb, info, f"{key} END bas: {press}, bırak: {release}, {time} ms", (key,), END, lambda _: record, backups)
+
+
+def dks_record(info, points, outputs):
+    """points: (sığ, derin) mm. outputs: [(tuş, [(başlangıç, bitiş noktası), ...]), ...]; noktalar 1-4, eşitse dokunuş."""
+    low, high = points
+    least, most = info["actuation_range_mm"]
+    if not least <= low < high <= most:
+        raise ProtocolError(f"DKS noktaları {least}-{most} mm arasında ve ilki küçük olmalı")
+    raw = [round(p / info["step_mm"]) for p in points]
+    if any(abs(p / info["step_mm"] - n) > 1e-6 for p, n in zip(points, raw)):
+        raise ProtocolError(f"DKS noktaları {info['step_mm']} mm'nin katı olmalı")
+    if not 1 <= len(outputs) <= DKS_OUTPUTS:
+        raise ProtocolError(f"DKS için 1-{DKS_OUTPUTS} tuş verin")
+    at = (raw[0] | DKS_DOWN, raw[1] | DKS_DOWN, raw[1], raw[0])
+    counts, body = [0] * DKS_OUTPUTS, b""
+    for row, (key, spans) in enumerate(outputs):
+        flat = [p for i, j in spans for p in ((i,) if i == j else (i, j))]
+        if not flat or flat != sorted(set(flat)) or flat[0] < 1 or flat[-1] > DKS_POINTS:
+            raise ProtocolError(f"{key}: DKS aralıkları 1-{DKS_POINTS} içinde, artan ve çakışmayan olmalı")
+        counts[row] = len(spans)
+        for i, j in spans:
+            body += bytes(output_code(key)) + at[i - 1].to_bytes(2, "little") + at[j - 1].to_bytes(2, "little")
+    body = bytes((counts[1] << 4 | counts[0], counts[3] << 4 | counts[2])) + body + b"".join(n.to_bytes(2, "little") for n in raw)
+    return bytes((DKS, len(body))) + body
+
+
+def set_dks(kb, info, key, points, outputs, backups):
+    """Dynamic Keystroke: basış derinliğine göre en çok 4 ayrı tuş."""
+    record = dks_record(info, points, outputs)
+    return set_advanced(kb, info, f"{key} " + advanced_text(record, info["step_mm"]), (key,), DKS, lambda _: record, backups)
+
+
+def clear_advanced(kb, info, key, backups):
+    """Tuştaki gelişmiş ayarı kaldırır; SOCD ve RS'te çiftin öbür tuşu da varsayılana döner."""
+    return set_advanced(kb, info, f"{key} gelişmiş ayarı kaldırıldı", (key,), None, None, backups, off=True)
+
+
+def show_advanced(kb, info):
+    default, keys = (kb.read(c, info["keymap_bytes"]) for c in (GET_DEFAULT_KEYS, GET_KEYS))
+    groups = advanced_groups(keys, kb.read(GET_ADVANCED, info["advanced_bytes"]))
+    name = lambda slot: key_name(*default[slot * 3 + 1:slot * 3 + 3]) or f"slot {slot}"
+    show("gelişmiş tuşlar", [(", ".join(map(name, slots)), advanced_text(record, info["step_mm"])) for _, record, slots in groups.values()] or [("yok", "")])
 
 
 def macro_slot(number):
@@ -1019,6 +1169,31 @@ def parse_args():
     p.add_argument("key_b")
     p.add_argument("--priority", choices=SOCD_PRIORITY, default="last", help="last: son basılan (Snap Tap), neutral: ikisi de iptal, first/second: hep o tuş")
     p.add_argument("--off", action="store_true", help="çifti kaldır")
+    p = add("rs", "iki tuştan daha derine basılan geçerli olsun (Rappy Snappy)")
+    p.add_argument("key_a")
+    p.add_argument("key_b")
+    p.add_argument("--off", action="store_true", help="çifti kaldır")
+    timed = lambda p, ms: p.add_argument("--time", type=int, default=ms, metavar="MS", help=f"0-{ADVANCED_TIME_MAX_MS}, varsayılan {ms}")
+    p = add("mt", "Mod-Tap: kısa basış ve basılı tutma ayrı tuş gönderir")
+    p.add_argument("key")
+    p.add_argument("--tap", required=True, metavar="TUŞ")
+    p.add_argument("--hold", required=True, metavar="TUŞ")
+    timed(p, 100)
+    p = add("tgl", "Toggle: bir basış tuşu basılı bırakır, ikincisi kaldırır")
+    p.add_argument("key")
+    p.add_argument("output", metavar="TUŞ")
+    timed(p, 100)
+    p = add("end", "basınca bir tuş, bırakınca başka bir tuş gönder")
+    p.add_argument("key")
+    p.add_argument("--press", required=True, metavar="TUŞ")
+    p.add_argument("--release", required=True, metavar="TUŞ")
+    timed(p, 50)
+    p = add("dks", "Dynamic Keystroke: derinliğe göre en çok 4 tuş, ör. dks w --points 1 3 --key w=1-4 --key lshift=2-3")
+    p.add_argument("key")
+    p.add_argument("--points", nargs=2, type=float, required=True, metavar="MM", help="sığ ve derin nokta; 1, 2 basarken, 3, 4 bırakırken geçilir")
+    p.add_argument("--key", dest="outputs", action="append", required=True, metavar="TUŞ=ARALIK", help="1-4: 1'de basar 4'te bırakır; 1,3: iki dokunuş")
+    p = add("advanced", "gelişmiş tuşları listele ya da birini kaldır")
+    p.add_argument("clear", nargs="?", metavar="TUŞ", help="bu tuştaki gelişmiş ayarı kaldır")
     p = add("macro", "makroları listele, yaz, sil; bir tuşa bağla")
     macro = p.add_subparsers(dest="action", metavar="işlem")
     sub_add = lambda name, text: macro.add_parser(name, help=text, description=text, parents=[common])
@@ -1077,6 +1252,18 @@ def run(kb, info, a):
             show_macros(kb, info)
     elif a.command == "socd":
         return set_socd(kb, info, a.key_a, a.key_b, backups, a.priority, a.off)
+    elif a.command == "rs":
+        return set_rs(kb, info, a.key_a, a.key_b, backups, a.off)
+    elif a.command == "mt":
+        return set_mt(kb, info, a.key, a.tap, a.hold, a.time, backups)
+    elif a.command == "tgl":
+        return set_tgl(kb, info, a.key, a.output, a.time, backups)
+    elif a.command == "end":
+        return set_end(kb, info, a.key, a.press, a.release, a.time, backups)
+    elif a.command == "dks":
+        return set_dks(kb, info, a.key, a.points, [parse_dks_output(o) for o in a.outputs], backups)
+    elif a.command == "advanced":
+        return clear_advanced(kb, info, a.clear, backups) if a.clear else show_advanced(kb, info)
     else:
         show("cihaz bilgisi", info.items())
         if a.command == "dump":

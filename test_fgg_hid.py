@@ -328,6 +328,81 @@ class SetSocd(WriteCase):
             self.assertEqual(kb.snapshot(), before)
 
 
+class Advanced(WriteCase):
+    """Beklenen kayıtlar uygulamanın handleSave*Data fonksiyonlarının Node'daki çıktısıdır."""
+    DKS = [("a", [(1, 4)]), ("lshift", [(2, 3)]), ("mouse-left", [(1, 1), (3, 3)])]
+
+    def triplet(self, slot):
+        return self.kb.areas[0x17][slot * 3:slot * 3 + 3].hex()
+
+    def record(self, write, *args, **kwargs):
+        write(self.kb, INFO, *args, self.backups, **kwargs)
+        return self.kb.areas[0x3A].rstrip(b"\0").hex()
+
+    def test_records_match_the_app(self):
+        for want, write, args in (("8106c80002010129", f.set_mt, ("caps", "esc", "lctrl", 200)), ("82042c010104", f.set_tgl, ("caps", "a", 300)),
+                                  ("8506320001290202", f.set_end, ("caps", "esc", "lshift", 50)), ("84061d01041f0107", f.set_rs, ("a", "d")),
+                                  ("801e11020104e883e8030202b88bb80b0301e883e8830301b80bb80be803b80b", f.set_dks, ("caps", (1.0, 3.0), self.DKS))):
+            self.kb = FakeKeyboard()
+            self.assertEqual(self.record(write, *args), want)
+            kind = int(want[:2], 16)
+            self.assertEqual({s for s in range(128) if self.kb.areas[0x17][s * 3] == kind}, {A, D} if kind == 0x84 else {CAPS})
+
+    def test_parsed_record_describes_what_was_written(self):
+        parse = lambda: f.parse_advanced(bytes(self.kb.areas[0x3A]).rstrip(b"\0"), 0.001)
+        self.record(f.set_mt, "caps", "esc", "lctrl", 200)
+        self.assertEqual(parse(), {"kind": "MT", "tap": "esc", "hold": "lctrl", "time": 200})
+        self.record(f.set_dks, "caps", (1.0, 3.0), self.DKS)
+        self.assertEqual(parse(), {"kind": "DKS", "points": (1.0, 3.0), "outputs": self.DKS})
+        self.record(f.set_tgl, "caps", "a", 300)
+        self.assertEqual(parse(), {"kind": "TGL", "key": "a", "time": 300})
+        self.record(f.set_end, "caps", "esc", "lshift", 50)
+        self.assertEqual(parse(), {"kind": "END", "press": "esc", "release": "lshift", "time": 50})
+        self.assertEqual(f.parse_advanced(bytes.fromhex("83261d01041f0107"), 0.001),
+                         {"kind": "SOCD", "priority": "first", "slots": (A, D), "keys": ("a", "d")})
+
+    def test_new_setting_replaces_the_old_one_on_the_same_keys(self):
+        self.record(f.set_mt, "caps", "esc", "lctrl", 200)
+        self.assertEqual(self.record(f.set_tgl, "caps", "a", 300), "82042c010104")
+        self.kb = FakeKeyboard()
+        self.record(f.set_socd, "a", "d")
+        self.assertEqual(self.record(f.set_rs, "a", "d"), "84061d01041f0107")
+
+    def test_clear_restores_everything_and_keeps_the_others(self):
+        before = self.kb.snapshot()
+        self.record(f.set_rs, "a", "d")
+        only_rs = self.kb.snapshot()
+        self.record(f.set_dks, "caps", (1.0, 3.0), self.DKS)
+        self.record(f.set_mt, "s", "s", "lshift", 200)
+        for key in ("caps", "s"):
+            f.clear_advanced(self.kb, INFO, key, self.backups)
+        self.assertEqual(self.kb.snapshot(), only_rs)
+        f.clear_advanced(self.kb, INFO, "d", self.backups)       # çiftin herhangi bir tuşu yeter
+        self.assertEqual(self.kb.snapshot(), before)
+
+    def test_bad_settings_are_refused_before_writing(self):
+        for args in (("caps", "esc", "vol+", 200), ("caps", "esc", "lctrl", 1001), ("caps", "esc", "lctrl", -1), ("fn", "esc", "lctrl", 200)):
+            self.assertRefused(f.set_mt, *args)
+        for points, outputs in (((3.0, 1.0), self.DKS), ((1.0, 1.0), self.DKS), ((0.05, 3.0), self.DKS), ((1.0, 3.5), self.DKS), ((1.0, 3.0), []),
+                                ((1.0, 3.0), [("a", [])]), ((1.0, 3.0), self.DKS * 2), ((1.0, 3.0), [("a", [(0, 1)])]), ((1.0, 3.0), [("a", [(3, 5)])]),
+                                ((1.0, 3.0), [("a", [(3, 2)])]), ((1.0, 3.0), [("a", [(1, 3), (2, 4)])]), ((1.0005, 3.0), self.DKS)):
+            with self.subTest(points=points, outputs=outputs):
+                self.assertRefused(f.set_dks, "caps", points, outputs)
+        self.assertRefused(f.clear_advanced, "caps")
+        self.record(f.set_socd, "a", "d")
+        self.kb.frames.clear()
+        self.assertRefused(f.set_mt, "a", "a", "lctrl", 200)      # çiftin tek tuşu sessizce sökülmez
+        self.assertRefused(f.set_rs, "a", "caps")
+        self.assertRefused(lambda kb, info, backups: f.set_rs(kb, info, "a", "d", backups, off=True))   # RS değil SOCD
+
+    def test_dks_text(self):
+        self.assertEqual(f.parse_dks_output("w=1-4"), ("w", [(1, 4)]))
+        self.assertEqual(f.parse_dks_output("==1,3-4"), ("=", [(1, 1), (3, 4)]))
+        for bad in ("w", "w=", "=1", "w=x", "w=1-", "w=1-2-3"):
+            with self.subTest(bad), self.assertRaises(f.ProtocolError):
+                f.parse_dks_output(bad)
+
+
 class KeyMap(WriteCase):
     def map(self, changes, layer="main"):
         return f.set_keys(self.kb, INFO, changes, self.backups, layer=layer)
