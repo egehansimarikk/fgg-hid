@@ -10,10 +10,12 @@ Bağımlılık: yalnızca sistemdeki libhidapi-hidraw (Debian/Ubuntu: libhidapi-
     ./fgg_hid.py speed 3      efekt hızı, 0-4 (büyük = hızlı)
     ./fgg_hid.py effect 9     ışık efekti, 0-18 (liste: EFFECTS)
     ./fgg_hid.py color ff6000 tek renk (RRGGBB) ya da çok renkli için: color rainbow
+    ./fgg_hid.py keycolor all=000000 w,a,s,d=00ff00   tuş başına renk (efekt 17'de görünür)
     ./fgg_hid.py travel w --press 0.4 --release 0.2 --rt on --rt-press 0.2 --rt-release 0.2   (mm)
     ./fgg_hid.py socd a d     Snap Tap: son basılan kazanır (--priority last|neutral|first|second, --off)
     ./fgg_hid.py profile 2    profil, 1-3
     ./fgg_hid.py polling 8k   polling rate, 1k|2k|4k|8k
+    ./fgg_hid.py restore      yedekleri listele; restore 1 en yenisini geri yükler
     ./fgg_hid.py -v           giden/gelen paketleri göster
     ./fgg_hid.py --selftest   donanımsız kodlayıcı testi
 
@@ -28,6 +30,7 @@ import pathlib
 import re
 import sys
 import time
+from typing import NamedTuple, Optional
 
 VID = 0x28E9
 PID = 0x3256                      # 12886, MAD 60 V2 (kaynaktaki proje adı: MK653)
@@ -41,12 +44,22 @@ RESULT_OK, RESULT_FAIL = 0x55, 0x0F
 
 GET_DEVICE_INFO, GET_FUNCTION, GET_DEFAULT_KEYS, GET_KEYS = 0x12, 0x14, 0x16, 0x17
 GET_SN, GET_DEFAULT_FUNCTION, GET_PROFILE, GET_FN_KEYS = 0x22, 0x23, 0x30, 0x33
-GET_TRAVEL, GET_ADVANCED, GET_FIRMWARE = 0x38, 0x3A, 0xB0
+GET_TRAVEL, GET_ADVANCED, GET_FIRMWARE, GET_COLORS = 0x38, 0x3A, 0xB0, 0x19
 READ_COMMANDS = {GET_DEVICE_INFO, GET_FUNCTION, GET_DEFAULT_KEYS, GET_KEYS, GET_SN, GET_DEFAULT_FUNCTION,
-                 GET_PROFILE, GET_FN_KEYS, GET_TRAVEL, GET_ADVANCED, GET_FIRMWARE}
+                 GET_PROFILE, GET_FN_KEYS, GET_TRAVEL, GET_ADVANCED, GET_FIRMWARE, GET_COLORS}
 
-SET_FUNCTION, SET_KEYS, SET_PROFILE, SET_TRAVEL, SET_ADVANCED = 0x15, 0x18, 0x31, 0x39, 0x3B
-WRITE_COMMANDS = {SET_FUNCTION, SET_KEYS, SET_PROFILE, SET_TRAVEL, SET_ADVANCED}
+SET_FUNCTION, SET_KEYS, SET_PROFILE, SET_TRAVEL, SET_ADVANCED, SET_COLORS = 0x15, 0x18, 0x31, 0x39, 0x3B, 0x1A
+WRITE_COMMANDS = {SET_FUNCTION, SET_KEYS, SET_PROFILE, SET_TRAVEL, SET_ADVANCED, SET_COLORS}
+
+# Yazılabilen alanlar: ad -> (okuma, yazma, parse_device_info'daki boy). Sıra yazma sırasıdır: tuşlar, gösterdikleri kayıtlardan sonra.
+AREAS = {
+    "function": (GET_FUNCTION, SET_FUNCTION, "function_bytes"),
+    "travel": (GET_TRAVEL, SET_TRAVEL, "travel_bytes"),
+    "colors": (GET_COLORS, SET_COLORS, "keymap_bytes"),
+    "advanced": (GET_ADVANCED, SET_ADVANCED, "advanced_bytes"),
+    "keys": (GET_KEYS, SET_KEYS, "keymap_bytes"),
+    "profile": (GET_PROFILE, SET_PROFILE, None),               # 1 byte
+}
 
 # Fonksiyon alanındaki ışık ofsetleri. Byte 4 (yön) ve 9 (hazır renk numarası) yazılmaz.
 EFFECT, BRIGHTNESS, SPEED, COLOR_MODE, RGB = 1, 2, 3, 5, 6
@@ -54,7 +67,9 @@ EFFECTS = ("dalga", "bulut", "neon", "girdap", "çiçek", "uçuş", "yağmur", "
            "dalgacık", "lazer", "tek nokta", "yayılma", "tarama", "geçiş", "özel", "kapalı")
 POLLING_BYTE, POLLING = 45, {"8k": 0, "4k": 1, "2k": 2, "1k": 3}
 PERFORMANCE_BYTE, RT_STEP_MM = 63, {0: 0.001, 1: 0.005, 2: 0.01, 3: 0.02}
-SOCD, SOCD_PRIORITY = 0x83, {"last": 0, "neutral": 1, "first": 2, "second": 3}
+DYNAMIC_LIGHTING_BYTE = 57        # değişince klavye yeniden bağlanır
+CUSTOM_EFFECT = 17
+SOCD, RS, SOCD_PRIORITY = 0x83, 0x84, {"last": 0, "neutral": 1, "first": 2, "second": 3}
 LIGHT_COMMANDS = ("brightness", "speed", "effect", "color")
 
 
@@ -272,6 +287,23 @@ def advanced_record(area, triplet):
     return area[start:start + 2 + length]
 
 
+def advanced_groups(keys, area):
+    """Kayıt ofseti -> (tür, kayıt, onu gösteren slotlar). Tuşlar ile kayıtlar uyuşmuyorsa hata verir."""
+    groups = {}
+    for slot in range(len(keys) // 3):
+        t = keys[slot * 3:slot * 3 + 3]
+        if t[0] in ADVANCED:
+            start = u16(t, 1)
+            record = advanced_record(area, t) if start + 1 < len(area) else b""
+            if len(record) < 3 or record[0] != t[0] or start + len(record) > len(area):
+                raise ProtocolError(f"slot {slot} geçersiz bir gelişmiş tuş kaydını gösteriyor, dokunulmadı")
+            groups.setdefault(start, (t[0], record, []))[2].append(slot)
+    for kind, record, slots in groups.values():
+        if kind in (SOCD, RS) and set(slots) != {record[2], record[5]}:
+            raise ProtocolError(f"slot {slots} ile gösterdikleri çift kaydı uyuşmuyor, dokunulmadı")
+    return groups
+
+
 def travel_patch(slot, info, rt_step, press=None, release=None, rt=None, rt_press=None, rt_release=None):
     """Bir travel slotunun yeni hâli. Verilmeyen alanlar, deadzone'lar ve switch türü aynen kalır."""
     if all(v is None for v in (press, release, rt, rt_press, rt_release)):
@@ -324,14 +356,15 @@ def dump(kb, info):
     default, keys, fn = (kb.read(c, info["keymap_bytes"]) for c in (GET_DEFAULT_KEYS, GET_KEYS, GET_FN_KEYS))
     travel = kb.read(GET_TRAVEL, info["travel_bytes"])
     adv = kb.read(GET_ADVANCED, info["advanced_bytes"])
+    colors = kb.read(GET_COLORS, info["keymap_bytes"])
     size = info["travel_slot_bytes"]
-    print("\n[tuşlar]  slot  varsayılan  aktif     Fn        travel")
+    print("\n[tuşlar]  slot  varsayılan  aktif     Fn        özel renk  travel")
     for slot in range(info["keymap_bytes"] // 3):
         d, k, f = (m[slot * 3:slot * 3 + 3] for m in (default, keys, fn))
         if not any(d):
             continue
         s = travel[slot * size:(slot + 1) * size]
-        line = f"          {slot:4}  {d.hex(' ')}    {k.hex(' ')}  {f.hex(' ')}  "
+        line = f"          {slot:4}  {d.hex(' ')}    {k.hex(' ')}  {f.hex(' ')}  {colors[slot * 3:slot * 3 + 3].hex()}     "
         if len(s) == size:
             t = parse_travel_slot(s, info["step_mm"])
             line += f"{t['press']:.3f}/{t['release']:.3f} RT={'açık' if t['rt'] else 'kapalı'} {t['rt_press']:.3f}/{t['rt_release']:.3f} ölü={t['bottom_dead']:.3f} sw={t['switch']}"
@@ -361,14 +394,18 @@ def backup_dir():
     return pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local/state") / "fgg-hid"
 
 
+def parse_color(text, alternative=""):
+    if not re.fullmatch(r"#?[0-9a-fA-F]{6}", text):
+        raise ProtocolError(f"{text!r}: renk RRGGBB (ör. ff6000){alternative} olmalı")
+    return bytes.fromhex(text.removeprefix("#"))
+
+
 def light_patch(info, command, value):
     """Işık komutunu {ofset: byte} değişikliğine çevirir."""
     if command == "color":
         if value == "rainbow":
             return {COLOR_MODE: 1}
-        if not re.fullmatch(r"#?[0-9a-fA-F]{6}", value):
-            raise ProtocolError("renk RRGGBB (ör. ff6000) ya da rainbow olmalı")
-        return {COLOR_MODE: 0} | dict(enumerate(bytes.fromhex(value.removeprefix("#")), RGB))
+        return {COLOR_MODE: 0} | dict(enumerate(parse_color(value, " ya da rainbow"), RGB))
     top = {"brightness": info["light_level_max"], "speed": info["light_speed_max"], "effect": len(EFFECTS) - 1}[command]
     if not re.fullmatch(r"[0-9]{1,3}", value) or int(value) > top:
         raise ProtocolError(f"{command} 0-{top} arasında bir sayı olmalı")
@@ -377,36 +414,42 @@ def light_patch(info, command, value):
     return {"brightness": {BRIGHTNESS: n}, "speed": {SPEED: top - n}, "effect": {EFFECT: n}}[command]
 
 
+def read_area(kb, info, name):
+    get_cmd, _, size = AREAS[name]
+    return kb.read(get_cmd, info[size]) if size else kb.read(get_cmd, 64)[:1]
+
+
 def commit(kb, info, label, steps, backups):
     """Bütün ayar yazmaları buradan geçer: yedekle, sırayla yaz, geri oku; bir sorun çıkarsa hepsini geri al.
 
-    steps: (ad, okuma komutu, yazma komutu, eski, yeni)
+    steps: (AREAS'taki ad, eski, yeni)
     """
     if info["product_id"] != PID:
         raise ProtocolError("yazma yalnızca MAD 60 V2 için açık, bu model denenmedi")
-    steps = [s for s in steps if s[3] != s[4]]
+    steps = [s for s in steps if s[1] != s[2]]
     if not steps:
         print(f"\n{label}: zaten ayarlı, yazılmadı")
         return
     backups.mkdir(parents=True, exist_ok=True)
     stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10**9:09}"
+    profile = kb.read(GET_PROFILE, 64)[0] + 1
     saved = []
-    for name, _, _, old, _ in steps:
-        saved.append(backups / f"{name}-{stamp}.hex")
+    for name, old, _ in steps:
+        saved.append(backups / f"{name}-p{profile}-{stamp}.hex")
         saved[-1].write_text(old.hex(" ") + "\n")
     files = ", ".join(map(str, saved))
     try:
-        for _, _, set_cmd, _, new in steps:
-            kb.write(set_cmd, new)
-        for name, get_cmd, _, _, new in steps:
-            if diff := changes(new, kb.read(get_cmd, len(new))):
+        for name, _, new in steps:
+            kb.write(AREAS[name][1], new)
+        for name, _, new in steps:
+            if diff := changes(new, read_area(kb, info, name)):
                 raise ProtocolError(f"geri okunan {name} alanı farklı: " + ", ".join(f"byte {i}: {a:02x} yerine {b:02x}" for i, a, b in diff[:8]))
     except ProtocolError as e:
         restored = True
-        for _, get_cmd, set_cmd, old, _ in reversed(steps):
+        for name, old, _ in reversed(steps):
             try:
-                kb.write(set_cmd, old)
-                restored &= kb.read(get_cmd, len(old)) == old
+                kb.write(AREAS[name][1], old)
+                restored &= read_area(kb, info, name) == old
             except ProtocolError:
                 restored = False
         state = "eski hâline döndürüldü" if restored else "ESKİ HÂLİNE DÖNDÜRÜLEMEDİ"
@@ -416,11 +459,11 @@ def commit(kb, info, label, steps, backups):
 
 def patch_function(kb, info, label, patch, backups):
     """Fonksiyon alanında yalnız patch'teki {ofset: byte} değerlerini değiştirir."""
-    old = kb.read(GET_FUNCTION, info["function_bytes"])
+    old = read_area(kb, info, "function")
     new = bytearray(old)
     for i, byte in patch.items():
         new[i] = byte
-    commit(kb, info, label, [("function", GET_FUNCTION, SET_FUNCTION, old, bytes(new))], backups)
+    commit(kb, info, label, [("function", old, bytes(new))], backups)
 
 
 def set_light(kb, info, command, value, backups):
@@ -439,8 +482,7 @@ def set_profile(kb, info, number, backups):
     """Kullanıcıya 1-3, cihazda 0-2. Profil değişince bütün ayar alanları da o profilinkiler olur."""
     if number not in ("1", "2", "3"):
         raise ProtocolError("profil 1-3 arasında olmalı")
-    old = kb.read(GET_PROFILE, 64)[:1]
-    commit(kb, info, f"profil {number}", [("profile", GET_PROFILE, SET_PROFILE, old, bytes([int(number) - 1]))], backups)
+    commit(kb, info, f"profil {number}", [("profile", read_area(kb, info, "profile"), bytes([int(number) - 1]))], backups)
 
 
 def set_travel(kb, info, key, backups, **values):
@@ -452,7 +494,7 @@ def set_travel(kb, info, key, backups, **values):
     start = slot * size
     patched = travel_patch(old[start:start + size], info, RT_STEP_MM[mode], **values)
     label = f"{key} travel " + " ".join(f"{k}={v}" for k, v in parse_travel_slot(patched, info["step_mm"]).items())
-    commit(kb, info, label, [("travel", GET_TRAVEL, SET_TRAVEL, old, old[:start] + patched + old[start + size:])], backups)
+    commit(kb, info, label, [("travel", old, old[:start] + patched + old[start + size:])], backups)
 
 
 def set_socd(kb, info, key_a, key_b, backups, priority="last", off=False):
@@ -463,16 +505,7 @@ def set_socd(kb, info, key_a, key_b, backups, priority="last", off=False):
     if a == b:
         raise ProtocolError("SOCD için iki farklı tuş gerekir")
     triplet = lambda m, slot: bytes(m[slot * 3:slot * 3 + 3])
-
-    groups = {}                   # kayıt ofseti -> (tür, kayıt, onu gösteren slotlar)
-    for slot in range(len(keys) // 3):
-        t = triplet(keys, slot)
-        if t[0] in ADVANCED:
-            start = u16(t, 1)
-            record = advanced_record(area, t) if start + 1 < len(area) else b""
-            if len(record) < 3 or record[0] != t[0] or start + len(record) > len(area):
-                raise ProtocolError(f"slot {slot} geçersiz bir gelişmiş tuş kaydını gösteriyor, dokunulmadı")
-            groups.setdefault(start, (t[0], record, []))[2].append(slot)
+    groups = advanced_groups(keys, area)
     pair = next((start for start, (kind, _, slots) in groups.items() if kind == SOCD and set(slots) == {a, b}), None)
     if pair is not None:
         del groups[pair]
@@ -498,9 +531,107 @@ def set_socd(kb, info, key_a, key_b, backups, priority="last", off=False):
     if len(new_area) > len(area):
         raise ProtocolError("gelişmiş tuş alanı dolu")
     commit(kb, info, f"SOCD {key_a}+{key_b} " + ("kapalı" if off else priority), [
-        ("advanced", GET_ADVANCED, SET_ADVANCED, area, bytes(new_area.ljust(len(area), b"\0"))),
-        ("keys", GET_KEYS, SET_KEYS, keys, bytes(new_keys)),
+        ("advanced", area, bytes(new_area.ljust(len(area), b"\0"))),
+        ("keys", keys, bytes(new_keys)),
     ], backups)
+
+
+def key_slots(default_keys):
+    """Gerçek tuşların slotları; 10 00 00 ve 00 00 00 boş yerlerdir."""
+    return [i for i in range(len(default_keys) // 3) if any(default_keys[i * 3 + 1:i * 3 + 3])]
+
+
+def set_key_colors(kb, info, assignments, backups):
+    """Özel ışık renkleri (0x19/0x1A): slot başına R G B. Atamalar "tuş[,tuş…]=RRGGBB" ya da "all=RRGGBB", soldan sağa."""
+    default, old = kb.read(GET_DEFAULT_KEYS, info["keymap_bytes"]), read_area(kb, info, "colors")
+    new = bytearray(old)
+    for item in assignments:
+        names, sep, color = item.rpartition("=")
+        if not sep or not names:
+            raise ProtocolError(f"{item!r}: tuş=RRGGBB biçiminde olmalı, ör. caps=ff6000")
+        rgb = parse_color(color)
+        for name in [names] if names in KEYS else names.split(","):
+            if name.lower() == "all":
+                slots = key_slots(default)
+            elif name.lower() == "fn":
+                slots = [i for i in key_slots(default) if default[i * 3:i * 3 + 3] == b"\x60\x01\x00"]
+            else:
+                slots = [find_slot(default, name)]
+            for slot in slots:
+                new[slot * 3:slot * 3 + 3] = rgb
+    commit(kb, info, "keycolor " + " ".join(assignments), [("colors", old, bytes(new))], backups)
+    if read_area(kb, info, "function")[EFFECT] != CUSTOM_EFFECT:
+        print(f"renkler efekt {CUSTOM_EFFECT} seçiliyken görünür: effect {CUSTOM_EFFECT}")
+
+
+class Backup(NamedTuple):
+    id: str                       # zaman damgası; aynı işlemin dosyaları aynı damgayı taşır
+    profile: Optional[int]        # 1-3, eski adlı dosyalarda bilinmiyor
+    files: dict                   # alan adı -> dosya
+
+
+def list_backups(backups):
+    """En yeniden eskiye."""
+    found = {}
+    for path in backups.glob("*.hex"):
+        m = re.fullmatch(r"(\w+)-(?:p([1-3])-)?(\d{8}-\d{6}(?:-\d{9})?)\.hex", path.name)
+        if m and m[1] in AREAS:
+            found.setdefault(m[3], Backup(m[3], int(m[2]) if m[2] else None, {})).files[m[1]] = path
+    return [found[k] for k in sorted(found, reverse=True)]
+
+
+def load_backup(kb, info, backup):
+    """Yedeği commit adımlarına çevirir: (ad, şimdiki, yedekteki)."""
+    steps = []
+    for name in AREAS:
+        if name in backup.files:
+            old = read_area(kb, info, name)
+            try:
+                data = bytes.fromhex(backup.files[name].read_text())
+            except ValueError:
+                data = b""
+            if len(data) != len(old):
+                raise ProtocolError(f"{backup.files[name].name} bozuk: {len(old)} byte olmalı")
+            steps.append((name, old, data))
+    return steps
+
+
+def show_backups(kb, info, backups):
+    listed = list_backups(backups)
+    print(f"\n[yedekler]  {backups}" + ("" if listed else "\n  yok"))
+    for i, b in enumerate(listed, 1):
+        try:
+            count = sum(len(changes(old, new)) for _, old, new in load_backup(kb, info, b))
+            state = f"şimdikinden {count} byte farklı" if count else "şimdikiyle aynı"
+        except ProtocolError as e:
+            state = str(e)
+        d = b.id
+        when = f"{d[:4]}-{d[4:6]}-{d[6:8]} {d[9:11]}:{d[11:13]}:{d[13:15]}"
+        print(f"  {i:3}  {when}  profil {b.profile or '?'}  {'+'.join(sorted(b.files)):<14} {state}  ({b.id})")
+    if listed:
+        print("\ngeri yüklemek için: restore <no ya da parantezdeki kimlik>")
+
+
+def restore(kb, info, which, backups):
+    """Bir işlemin yedeğini geri yazar. Yazmadan önce şimdiki hâl de yedeklenir, yani restore da geri alınabilir."""
+    listed = list_backups(backups)
+    if which.isdecimal() and 1 <= int(which) <= len(listed):
+        backup = listed[int(which) - 1]
+    else:
+        backup = next((b for b in listed if b.id == which), None)
+    if backup is None:
+        raise ProtocolError(f"{which!r} diye bir yedek yok, listelemek için: restore")
+    profile = kb.read(GET_PROFILE, 64)[0] + 1
+    if backup.profile not in (None, profile) and "profile" not in backup.files:
+        raise ProtocolError(f"bu yedek profil {backup.profile} için alınmış, şu an profil {profile} seçili; önce: profile {backup.profile}")
+    steps = load_backup(kb, info, backup)
+    after = {name: new for name, _, new in steps}
+    if "function" in after and after["function"][DYNAMIC_LIGHTING_BYTE] != kb.read(GET_FUNCTION, info["function_bytes"])[DYNAMIC_LIGHTING_BYTE]:
+        raise ProtocolError("yedek Windows Dynamic Lighting ayarını değiştiriyor; bu klavyeyi yeniden bağlar, desteklenmiyor")
+    if "keys" in after or "advanced" in after:
+        keys, area = (after.get(n) or read_area(kb, info, n) for n in ("keys", "advanced"))
+        advanced_groups(keys, area)
+    commit(kb, info, f"yedek {backup.id} ({'+'.join(sorted(backup.files))})", steps, backups)
 
 
 def selftest():
@@ -533,6 +664,10 @@ def parse_args():
         add(name, text).add_argument("value")
     add("profile", "profil 1-3").add_argument("value")
     add("polling", "polling rate").add_argument("value", choices=list(reversed(POLLING)))
+    add("keycolor", "tuş başına renk, efekt 17'de görünür").add_argument("assignments", nargs="+", metavar="TUŞ=RRGGBB",
+        help="ör. caps=ff6000 w,a,s,d=00ff00 all=000000; soldan sağa uygulanır")
+    add("restore", "yedekleri listele ya da birini geri yükle").add_argument("which", nargs="?", metavar="NO",
+        help="listedeki numara ya da kimlik; verilmezse yedekler listelenir")
     p = add("travel", "bir tuşun tetikleme mesafesi ve Rapid Trigger ayarı (mm)")
     p.add_argument("key")
     for name in ("press", "release", "rt-press", "rt-release"):
@@ -554,6 +689,10 @@ def run(kb, info, a):
         set_profile(kb, info, a.value, backups)
     elif a.command == "polling":
         set_polling(kb, info, a.value, backups)
+    elif a.command == "keycolor":
+        set_key_colors(kb, info, a.assignments, backups)
+    elif a.command == "restore":
+        restore(kb, info, a.which, backups) if a.which else show_backups(kb, info, backups)
     elif a.command == "travel":
         set_travel(kb, info, a.key, backups, press=a.press, release=a.release, rt=None if a.rt is None else a.rt == "on",
                    rt_press=a.rt_press, rt_release=a.rt_release)

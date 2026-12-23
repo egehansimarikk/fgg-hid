@@ -12,7 +12,8 @@ Unofficial project, not affiliated with or endorsed by the keyboard's manufactur
 
 - Actuation point, release point and Rapid Trigger, per key
 - SOCD / Snap Tap key pairs
-- Lighting: effect, brightness, speed, colour
+- Lighting: effect, brightness, speed, colour, and a custom colour per key
+- Lists the automatic backups and restores any of them
 - Polling rate and onboard profile
 - Reads device info, key maps and every setting above
 
@@ -83,11 +84,20 @@ fgg-hid effect 10                      # 0-18, see below
 fgg-hid color ff6000                   # one colour, RRGGBB
 fgg-hid color rainbow                  # multicolour
 
+# Colour per key, visible with effect 17. Applied left to right; other keys keep their colour.
+fgg-hid keycolor caps=ff6000
+fgg-hid keycolor all=000000 w,a,s,d=00ff00 fn=0000ff
+fgg-hid effect 17
+
+# Undo
+fgg-hid restore                        # list backups, newest first
+fgg-hid restore 1                      # restore the newest one
+
 fgg-hid -v info                        # show raw packets
 fgg-hid travel --help                  # options of one command
 ```
 
-**Key names:** `a`–`z`, `0`–`9`, `esc` `tab` `caps` `enter` `backspace` `space` `menu`, `lshift` `lctrl` `lalt` `lwin` and their `r…` versions, and symbols such as `-` `[` `;`. Names follow the US (ANSI) layout. Quote symbols the shell treats specially, for example `';'`.
+**Key names:** `a`–`z`, `0`–`9`, `esc` `tab` `caps` `enter` `backspace` `space` `menu`, `lshift` `lctrl` `lalt` `lwin` and their `r…` versions, and symbols such as `-` `[` `;`. Names follow the US (ANSI) layout. `keycolor` also accepts `fn` and `all`. Quote symbols the shell treats specially, for example `';'`.
 
 **Effects:** 0 wave, 1 cloud, 2 neon, 3 vortex, 4 flower, 5 flight, 6 rain, 7 flow, 8 colour mix, 9 breathing, 10 static, 11 ripple, 12 laser, 13 single point, 14 spread, 15 scan, 16 transition, 17 custom, 18 off.
 
@@ -103,7 +113,14 @@ Every write goes through the same steps:
 
 Out-of-range values are refused before anything is sent. The factory-reset (`0x20`) and firmware (`0xB1`–`0xB7`) commands are deliberately not implemented.
 
-There is no restore command yet: the backups are plain hex dumps of the area named in the file.
+### Restoring a backup
+
+`fgg-hid restore` lists the backups and shows how much each one differs from the current settings. `fgg-hid restore 1` writes the newest one back, using the same protected steps.
+
+- **It can be undone.** The state before the restore is backed up too, so running `restore 1` again reverses it.
+- **Numbers shift** after every write. In scripts, use the ID shown in brackets instead.
+- **A backup covers one whole area.** Restoring an old `travel` backup returns every key's travel to that moment, not just the key you changed then. `function` covers lighting, polling rate and the other general settings.
+- **Backups belong to a profile.** A backup taken on another profile is refused until you switch to it. Files from the first version do not record their profile and are listed with `?`.
 
 ### Protocol in brief
 
@@ -122,11 +139,12 @@ There is no restore command yet: the backups are plain hex dumps of the area nam
 | `12` / – | device info |
 | `14` / `15` | lighting, polling rate and other general settings, 64 bytes |
 | `17` / `18` | main key map, 3 bytes per key |
+| `19` / `1A` | custom colours, R G B per key |
 | `30` / `31` | active profile |
 | `38` / `39` | travel: actuation, Rapid Trigger, dead zones, 12 bytes per key |
 | `3A` / `3B` | advanced key records (SOCD, DKS, MT, TGL, RS, END) |
 
-[PROTOCOL.md](PROTOCOL.md) has all known commands and byte layouts, marked by how well each is verified. Macros, light direction and per-key RGB writing are not covered yet.
+[PROTOCOL.md](PROTOCOL.md) has all known commands and byte layouts, marked by how well each is verified. Macros and light direction are not covered yet.
 
 ### Development
 
@@ -145,7 +163,8 @@ Resmî olmayan bir projedir, klavyenin üreticisiyle bağlantısı yoktur. Sorum
 
 - Tuş başına tetikleme mesafesi, bırakma mesafesi ve Rapid Trigger
 - SOCD / Snap Tap tuş çiftleri
-- Işık: efekt, parlaklık, hız, renk
+- Işık: efekt, parlaklık, hız, renk ve tuş başına özel renk
+- Otomatik yedekleri listeleme ve istediğinizi geri yükleme
 - Polling rate ve klavye profili
 - Cihaz bilgisini, tuş haritalarını ve yukarıdaki bütün ayarları okuma
 
@@ -216,11 +235,20 @@ fgg-hid effect 10                      # 0-18, aşağıya bakın
 fgg-hid color ff6000                   # tek renk, RRGGBB
 fgg-hid color rainbow                  # çok renkli
 
+# Tuş başına renk, efekt 17'de görünür. Soldan sağa uygulanır, diğer tuşların rengi kalır.
+fgg-hid keycolor caps=ff6000
+fgg-hid keycolor all=000000 w,a,s,d=00ff00 fn=0000ff
+fgg-hid effect 17
+
+# Geri alma
+fgg-hid restore                        # yedekleri listele, en yenisi başta
+fgg-hid restore 1                      # en yenisini geri yükle
+
 fgg-hid -v info                        # ham paketleri göster
 fgg-hid travel --help                  # tek bir komutun seçenekleri
 ```
 
-**Tuş adları:** `a`–`z`, `0`–`9`, `esc` `tab` `caps` `enter` `backspace` `space` `menu`, `lshift` `lctrl` `lalt` `lwin` ve bunların `r…` hâlleri, `-` `[` `;` gibi semboller. Adlar ABD (ANSI) düzenine göredir. Kabuğun özel saydığı sembolleri tırnak içinde yazın, ör. `';'`.
+**Tuş adları:** `a`–`z`, `0`–`9`, `esc` `tab` `caps` `enter` `backspace` `space` `menu`, `lshift` `lctrl` `lalt` `lwin` ve bunların `r…` hâlleri, `-` `[` `;` gibi semboller. Adlar ABD (ANSI) düzenine göredir. `keycolor` ayrıca `fn` ve `all` kabul eder. Kabuğun özel saydığı sembolleri tırnak içinde yazın, ör. `';'`.
 
 **Efektler:** 0 dalga, 1 bulut, 2 neon, 3 girdap, 4 çiçek, 5 uçuş, 6 yağmur, 7 akış, 8 renk karışımı, 9 nefes, 10 sabit, 11 dalgacık, 12 lazer, 13 tek nokta, 14 yayılma, 15 tarama, 16 geçiş, 17 özel, 18 kapalı.
 
@@ -236,7 +264,14 @@ Her yazma aynı adımlardan geçer:
 
 Sınır dışı değerler hiçbir şey gönderilmeden reddedilir. Fabrika ayarı (`0x20`) ve firmware (`0xB1`–`0xB7`) komutları bilerek eklenmedi.
 
-Henüz geri yükleme komutu yok: yedekler, adı dosyada geçen alanın düz hex dökümüdür.
+### Yedekten geri yükleme
+
+`fgg-hid restore` yedekleri ve her birinin şimdiki ayarlardan ne kadar farklı olduğunu listeler. `fgg-hid restore 1` en yenisini aynı korumalı adımlarla geri yazar.
+
+- **Geri alınabilir.** Geri yüklemeden önceki hâl de yedeklenir; yeniden `restore 1` çalıştırmak işlemi tersine çevirir.
+- **Numaralar her yazmada kayar.** Scriptlerde numara yerine parantez içindeki kimliği kullanın.
+- **Bir yedek, alanın tamamını kapsar.** Eski bir `travel` yedeği yalnızca o gün değiştirdiğiniz tuşu değil, bütün tuşların travel ayarını o ana döndürür. `function` ışığı, polling rate'i ve diğer genel ayarları kapsar.
+- **Yedekler profile aittir.** Başka profilde alınmış yedek, o profile geçmeden yüklenmez. İlk sürümün dosyalarında profil bilgisi yoktur, listede `?` görünür.
 
 ### Protokol özeti
 
@@ -255,11 +290,12 @@ Henüz geri yükleme komutu yok: yedekler, adı dosyada geçen alanın düz hex 
 | `12` / – | cihaz bilgisi |
 | `14` / `15` | ışık, polling rate ve diğer genel ayarlar, 64 byte |
 | `17` / `18` | ana tuş haritası, tuş başına 3 byte |
+| `19` / `1A` | özel renkler, tuş başına R G B |
 | `30` / `31` | etkin profil |
 | `38` / `39` | travel: tetikleme, Rapid Trigger, deadzone, tuş başına 12 byte |
 | `3A` / `3B` | gelişmiş tuş kayıtları (SOCD, DKS, MT, TGL, RS, END) |
 
-Bilinen bütün komutlar ve byte düzenleri, ne kadar doğrulandıklarıyla birlikte [PROTOCOL.md](PROTOCOL.md) dosyasında. Makrolar, ışık yönü ve tuş başına RGB yazma henüz yok.
+Bilinen bütün komutlar ve byte düzenleri, ne kadar doğrulandıklarıyla birlikte [PROTOCOL.md](PROTOCOL.md) dosyasında. Makrolar ve ışık yönü henüz yok.
 
 ### Geliştirme
 

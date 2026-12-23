@@ -9,25 +9,26 @@ FUNCTION = bytes.fromhex("0004030200" "01ff000000") + bytes(range(10, 58)) + byt
 INFO = {"product_id": f.PID, "function_bytes": 64, "keymap_bytes": 384, "travel_bytes": 1536, "travel_slot_bytes": 12,
         "advanced_bytes": 1024, "light_level_max": 4, "light_speed_max": 4, "step_mm": 0.001,
         "actuation_range_mm": (0.1, 3.4), "rt_range_mm": (0.001, 3.0)}
-CAPS, A, S, D, SHIFT, FN = 28, 29, 30, 31, 42, 69
+EQUAL, CAPS, A, S, D, BLANK, SHIFT, COMMA, FN = 12, 28, 29, 30, 31, 40, 42, 51, 69
 # press 1.6, release 1.2, RT kapalı 1.0/1.0, alt deadzone 0.1, switch 1, üst deadzone 0.1
 SLOT = bytes.fromhex("4006 b004 e803 e803 6410 6400")
 
 
 def keymap():
     m = bytearray(384)
-    for slot, triplet in {CAPS: "100039", A: "100004", S: "100016", D: "100007", SHIFT: "100200", FN: "600100"}.items():
+    for slot, triplet in {CAPS: "100039", A: "100004", S: "100016", D: "100007", SHIFT: "100200", FN: "600100",
+                          EQUAL: "10002e", COMMA: "100036", BLANK: "100000"}.items():
         m[slot * 3:slot * 3 + 3] = bytes.fromhex(triplet)
     return m
 
 
 class FakeKeyboard(f.Keyboard):
     """Çerçeveleri hidapi yerine bellekteki alanlara uygular."""
-    AREAS = {0x15: 0x14, 0x18: 0x17, 0x31: 0x30, 0x39: 0x38, 0x3B: 0x3A}   # yazma -> okuma komutu
+    AREAS = {0x15: 0x14, 0x18: 0x17, 0x31: 0x30, 0x39: 0x38, 0x3B: 0x3A, 0x1A: 0x19}   # yazma -> okuma komutu
 
     def __init__(self, corrupt=None, fail_on=None):
         self.areas = {0x14: bytearray(FUNCTION), 0x16: keymap(), 0x17: keymap(), 0x30: bytearray(64),
-                      0x38: bytearray(SLOT * 128), 0x3A: bytearray(1024)}
+                      0x38: bytearray(SLOT * 128), 0x3A: bytearray(1024), 0x19: bytearray(b"\x01\x02\x03" * 128)}
         self.frames, self.corrupt, self.fail_on = [], corrupt, fail_on     # hatalar yalnız bir kez olur
 
     def _transact(self, frame, timeout):
@@ -136,7 +137,7 @@ class Commit(WriteCase):
         self.assertEqual(kb.areas[0x14], FUNCTION)
 
     def test_write_refuses_commands_outside_the_list(self):
-        for cmd in (0x20, 0xB1, 0xB7, 0x1A, 0x34, 0x37):
+        for cmd in (0x20, 0xB1, 0xB7, 0x1C, 0x34, 0x37):
             with self.assertRaises(ValueError):
                 self.kb.write(cmd, FUNCTION)
         self.assertEqual(self.kb.frames, [])
@@ -264,6 +265,114 @@ class ProfileAndPolling(WriteCase):
             self.assertRefused(f.set_profile, value)
         for value in ("500", "3k", ""):
             self.assertRefused(f.set_polling, value)
+
+
+class KeyColor(WriteCase):
+    def colors(self, *assignments):
+        """Değişen slotlar ve yeni renkleri."""
+        before = self.kb.snapshot()
+        f.set_key_colors(self.kb, INFO, assignments, self.backups)
+        after = self.kb.snapshot()
+        self.assertLessEqual({k for k in before if before[k] != after[k]}, {0x19})
+        return {i // 3: after[0x19][i:i + 3].hex() for i in range(0, 384, 3) if before[0x19][i:i + 3] != after[0x19][i:i + 3]}
+
+    def test_only_the_named_keys_change(self):
+        self.assertEqual(self.colors("caps=ff6000", "a,D=#00FF00"), {CAPS: "ff6000", A: "00ff00", D: "00ff00"})
+
+    def test_all_covers_real_keys_only_and_later_assignments_win(self):
+        self.assertEqual(self.colors("all=000000", "caps=ffffff"),
+                         {s: "000000" for s in (EQUAL, A, S, D, SHIFT, COMMA, FN)} | {CAPS: "ffffff"})
+
+    def test_fn_equals_and_comma_keys(self):
+        self.assertEqual(self.colors("fn=111111", "==222222", ",=333333"), {FN: "111111", EQUAL: "222222", COMMA: "333333"})
+
+    def test_bad_assignments_are_refused_before_writing(self):
+        for bad in ("caps", "caps=", "caps=fff", "caps=rainbow", "=ff0000", "yok=ff0000", "f12=ff0000", "a,,d=ff0000"):
+            with self.subTest(bad):
+                self.assertRefused(f.set_key_colors, ["a=ff0000", bad])
+
+
+class Restore(WriteCase):
+    def restore(self, which="1"):
+        f.restore(self.kb, INFO, which, self.backups)
+
+    def travel(self, press):
+        f.set_travel(self.kb, INFO, "caps", self.backups, press=press)
+
+    def backup(self, name, data):
+        self.backups.mkdir(exist_ok=True)
+        (self.backups / name).write_text(data if isinstance(data, str) else data.hex(" ") + "\n")
+
+    def test_every_kind_of_write_can_be_undone(self):
+        for write in (lambda: self.travel(1.5), lambda: f.set_socd(self.kb, INFO, "a", "d", self.backups),
+                      lambda: f.set_key_colors(self.kb, INFO, ["caps=ff0000"], self.backups),
+                      lambda: f.set_polling(self.kb, INFO, "8k", self.backups), lambda: f.set_profile(self.kb, INFO, "2", self.backups)):
+            before = self.kb.snapshot()
+            write()
+            self.assertNotEqual(self.kb.snapshot(), before)
+            self.restore()
+            self.assertEqual(self.kb.snapshot(), before)
+
+    def test_restoring_twice_redoes_the_change(self):
+        self.travel(1.5)
+        changed = self.kb.snapshot()
+        self.restore()
+        self.restore()
+        self.assertEqual(self.kb.snapshot(), changed)
+
+    def test_newest_is_first_and_id_selects_the_same_backup(self):
+        for press in (1.5, 1.4, 1.3):
+            self.travel(press)
+        listed = f.list_backups(self.backups)
+        self.assertEqual([b.id for b in listed], sorted((b.id for b in listed), reverse=True))
+        self.restore(listed[2].id)
+        self.assertEqual(self.kb.areas[0x38], SLOT * 128)
+
+    def test_socd_files_are_one_backup_written_records_first(self):
+        f.set_socd(self.kb, INFO, "a", "d", self.backups)
+        [backup] = f.list_backups(self.backups)
+        self.assertEqual(set(backup.files), {"advanced", "keys"})
+        self.kb.frames.clear()
+        self.restore()
+        self.assertEqual([x[0] for x in self.kb.frames], [0x3B] * 19 + [0x18] * 7)
+
+    def test_old_file_names_and_foreign_files(self):
+        self.backup("function-20261223-231909.hex", bytes([0, 9]) + FUNCTION[2:])
+        self.backup("function-20261223-232040-438851874.hex", FUNCTION)
+        for name in ("notlar.txt", "function-.hex", "firmware-20261223-232040.hex", "function-20261223-232040.hex.bak"):
+            self.backup(name, "00")
+        self.assertEqual([(b.id, b.profile) for b in f.list_backups(self.backups)],
+                         [("20261223-232040-438851874", None), ("20261223-231909", None)])
+        self.restore("2")
+        self.assertEqual(self.kb.areas[0x14][1], 9)
+
+    def test_unknown_selection_is_refused(self):
+        self.assertRefused(f.restore, "1")                # hiç yedek yok
+        self.travel(1.5)
+        self.kb.frames.clear()
+        for which in ("0", "2", "-1", "x", "../x"):
+            self.assertRefused(f.restore, which)
+
+    def test_damaged_files_are_refused_before_writing(self):
+        for data in (FUNCTION[:-1], FUNCTION + b"\0", "zz" * 64, ""):
+            self.backup("function-p1-20261223-232040-438851874.hex", data)
+            self.assertRefused(f.restore, "1")
+
+    def test_backup_of_another_profile_is_refused(self):
+        self.travel(1.5)
+        self.kb.areas[0x30][0] = 1
+        self.kb.frames.clear()
+        self.assertIn("profile 1", self.assertRefused(f.restore, "1"))
+
+    def test_dynamic_lighting_change_is_refused(self):     # byte 57 klavyeyi yeniden bağlar
+        self.backup("function-20261223-232040.hex", FUNCTION[:57] + b"\1" + FUNCTION[58:])
+        self.assertRefused(f.restore, "1")
+
+    def test_records_that_no_longer_match_the_keys_are_refused(self):
+        self.backup("advanced-20261223-232040.hex", bytes(1024))
+        f.set_socd(self.kb, INFO, "a", "d", self.backups)
+        self.kb.frames.clear()
+        self.assertRefused(f.restore, "20261223-232040")   # tuşlar kayda bağlı, kayıt silinirdi
 
 
 if __name__ == "__main__":

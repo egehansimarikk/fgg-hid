@@ -8,7 +8,7 @@ Güven işaretleri:
 - **[K]** kaynak kodda açıkça yazıyor, cihazda denenmedi
 - **[Ç]** çıkarım, kullanmadan önce doğrulayın
 
-**Yazma** komutlarından şunlar cihazda denendi [D]: `0x15` (ışık, byte 1–3 ve 5–8; polling, byte 45), `0x18` ve `0x3B` (SOCD çifti), `0x31` (profil), `0x39` (travel ve RT). Diğer bütün yazma yapıları [K] düzeyindedir.
+**Yazma** komutlarından şunlar cihazda denendi [D]: `0x15` (ışık, byte 1–3 ve 5–8; polling, byte 45), `0x18` ve `0x3B` (SOCD çifti), `0x1A` (CapsLock'un özel rengi), `0x31` (profil), `0x39` (travel ve RT). Diğer bütün yazma yapıları [K] düzeyindedir.
 
 ## 1. HID bağlantısı
 
@@ -86,7 +86,7 @@ sum = (cmd + addrL + addrH + len + Σdata) & 0xFFFF
 | `0x14` / `0x15` | getdData / setData | okuma / yazma | fonksiyon alanı [64], bkz. 3.5 [okuma ve yazma D] |
 | `0x16` | getKeyboard | okuma | varsayılan tuş haritası [384] [D] |
 | `0x17` / `0x18` | getkeyMessage / setkeyMessage | okuma / yazma | ana katman [384] [okuma ve yazma D] |
-| `0x19` / `0x1A` | get/setCustomLightMessage | okuma / yazma | özel RGB [384] |
+| `0x19` / `0x1A` | get/setCustomLightMessage | okuma / yazma | özel RGB [384], bkz. 3.6 [okuma ve yazma D] |
 | `0x1D` | syncLightSetting | yazma | canlı RGB karesi |
 | `0x1E` | closetbLightSetting | okuma | 64, canlı RGB modundan çıkar |
 | `0x20` | restKeyBoard | yazma | `01` = **fabrika ayarlarına dön** |
@@ -332,7 +332,7 @@ Başka hiçbir byte değişmedi. Ayarın kablo çıkarılınca korunup korunmad�
 
 Efekt numaraları: 0 dalga, 1 bulut, 2 neon, 3 girdap, 4 çiçek, 5 uçuş, 6 yağmur, 7 akış, 8 renk karışımı, 9 nefes, 10 sabit, 11 dalgacık, 12 lazer, 13 tek nokta, 14 yayılma, 15 tarama, 16 geçiş, 17 özel, 18 kapalı.
 
-- **Özel RGB** (`0x19`/`0x1A`): `R G B` × slot, 384 byte.
+- **Özel RGB** (`0x19`/`0x1A`): `R G B` × slot, 384 byte; efekt 17'nin renkleridir. Sıranın slot numarası olduğu, klavyede kayıtlı düzenden doğrulandı [D]: yeşil değerler W, A, S, D slotlarındaydı (16, 29, 30, 31).
 - **Canlı kare** (`0x1D`): Aynı düzen, kalıcı değil. Boy = (en büyük LED indeksi + 1) × 3; bu klavyede 210 byte, yani 4 paket. Müzik ve matris animasyonları bunu bilgisayarda hesaplayıp gönderir. Matris animasyonu için cihaza özgü bir format yoktur.
 - Bitince `0x1E` gönderilir (64 byte okuma olarak).
 - Bu modelde LED indeksi = slot numarası. Bazı modellerde `0x21` tablosu kullanılır.
@@ -366,10 +366,12 @@ Script uygulamadan daha katıdır: release > press, press + alt deadzone > 3,4 m
 ./fgg_hid.py speed 3      # efekt hızı, 0-4 (büyük = hızlı; cihaza 4 - değer yazılır)
 ./fgg_hid.py effect 9     # efekt, 0-18 (3.6'daki liste)
 ./fgg_hid.py color ff6000 # tek renk; çok renkli için: color rainbow
+./fgg_hid.py keycolor all=000000 w,a,s,d=00ff00   # tuş başına renk, efekt 17'de görünür
 ./fgg_hid.py travel w --press 0.4 --release 0.2 --rt on --rt-press 0.2 --rt-release 0.2   # mm
 ./fgg_hid.py socd a d     # Snap Tap; --priority last|neutral|first|second, kaldırmak için --off
 ./fgg_hid.py profile 2    # 1-3 (cihazda 0-2)
 ./fgg_hid.py polling 8k   # 1k|2k|4k|8k
+./fgg_hid.py restore      # yedekleri listele; restore 1 en yenisini geri yükler
 ./fgg_hid.py -v           # ham paketler
 ./fgg_hid.py --selftest   # donanımsız test
 python3 -m unittest       # yazma yolunun donanımsız testleri
