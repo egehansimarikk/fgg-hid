@@ -559,6 +559,60 @@ class Measuring(unittest.TestCase):
             pass
 
 
+class Draft(WriteCase):
+    """Arayüzün bekleyen değişiklikleri: aynı set_* fonksiyonları bellekteki kopyaya uygulanır."""
+
+    def setUp(self):
+        super().setUp()
+        self.draft = f.Draft(self.kb, INFO)
+
+    def test_edits_do_not_reach_the_keyboard_until_applied(self):
+        before = self.kb.snapshot()
+        f.set_socd(self.draft, INFO, "a", "d", None)
+        f.set_light(self.draft, INFO, "brightness", "1", None)
+        self.assertEqual((self.kb.frames, self.kb.snapshot(), self.backups.exists()), ([], before, False))
+        self.assertEqual({name for name, _, _ in self.draft.changes()}, {"advanced", "keys", "function"})
+        result = self.draft.apply(self.kb, INFO, self.backups)
+        self.assertEqual((result.written, self.draft.changes(), len(f.list_backups(self.backups))), (True, [], 1))
+        self.assertEqual(self.kb.areas[0x17][A * 3], f.SOCD)
+        f.restore(self.kb, INFO, "1", self.backups)
+        self.assertEqual(self.kb.snapshot(), before)
+
+    def test_edits_see_each_other_and_undoing_leaves_nothing(self):
+        f.set_macro(self.draft, INFO, 1, ["a"], None)
+        f.bind_macro(self.draft, INFO, "caps", 1, None)
+        f.unbind_macro(self.draft, INFO, "caps", None)
+        f.clear_macro(self.draft, INFO, 1, None)
+        self.assertEqual([n for n, _, _ in self.draft.changes()], ["macros"])      # boş alan ile boş tablo farklı byte'lardır
+        self.draft.revert()
+        self.assertEqual(self.draft.changes(), [])
+
+    def test_a_shortcut_pressed_meanwhile_is_kept(self):
+        f.set_option(self.draft, INFO, "winlock", "on", None)
+        self.kb.areas[0x14][f.BRIGHTNESS] = 0                    # Fn+A ile parlaklık değişti
+        self.draft.apply(self.kb, INFO, self.backups)
+        self.assertEqual((self.kb.areas[0x14][12], self.kb.areas[0x14][f.BRIGHTNESS]), (1, 0))
+
+    def test_other_changes_on_the_keyboard_are_not_overwritten(self):
+        f.set_keys(self.draft, INFO, {"caps": "esc"}, None)
+        self.kb.areas[0x17][S * 3 + 2] = 5
+        with self.assertRaisesRegex(f.ProtocolError, "yenileyin"):
+            self.draft.apply(self.kb, INFO, self.backups)
+        self.kb.areas[0x17][S * 3 + 2] = 0x16
+        self.kb.areas[0x30][0] = 2                               # profil değişti
+        with self.assertRaisesRegex(f.ProtocolError, "yenileyin"):
+            self.draft.apply(self.kb, INFO, self.backups)
+        self.assertEqual(self.kb.frames, [])
+        self.assertTrue(self.draft.changes())
+
+    def test_failed_apply_keeps_the_edits(self):
+        self.kb.fail_on = 0x18
+        f.set_keys(self.draft, INFO, {"caps": "esc"}, None)
+        with self.assertRaises(f.ProtocolError):
+            self.draft.apply(self.kb, INFO, self.backups)
+        self.assertEqual(self.draft.apply(self.kb, INFO, self.backups).written, True)
+
+
 class Reset(WriteCase):
     def reset(self, *names):
         before = self.kb.snapshot()

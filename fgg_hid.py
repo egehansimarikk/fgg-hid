@@ -798,20 +798,21 @@ def print_result(result):
 def commit(kb, info, label, steps, backups):
     """Bütün ayar yazmaları buradan geçer: yedekle, sırayla yaz, geri oku; bir sorun çıkarsa hepsini geri al.
 
-    steps: (AREAS'taki ad, eski, yeni)
+    steps: (AREAS'taki ad, eski, yeni). backups None ise yedek yazılmaz (yalnız Draft için).
     """
     if info["product_id"] != PID:
         raise ProtocolError("yazma yalnızca MAD 60 V2 için açık, bu model denenmedi")
     steps = [s for s in steps if s[1] != s[2]]
     if not steps:
         return Result(label, False, [])
-    backups.mkdir(parents=True, exist_ok=True)
-    stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10**9:09}"
-    profile = kb.read(GET_PROFILE, 64)[0] + 1
     saved = []
-    for name, old, _ in steps:
-        saved.append(backups / f"{name}-p{profile}-{stamp}.hex")
-        saved[-1].write_text(old.hex(" ") + "\n")
+    if backups is not None:
+        backups.mkdir(parents=True, exist_ok=True)
+        stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10**9:09}"
+        profile = kb.read(GET_PROFILE, 64)[0] + 1
+        for name, old, _ in steps:
+            saved.append(backups / f"{name}-p{profile}-{stamp}.hex")
+            saved[-1].write_text(old.hex(" ") + "\n")
     files = ", ".join(map(str, saved))
     try:
         for name, _, new in steps:
@@ -830,6 +831,51 @@ def commit(kb, info, label, steps, backups):
         state = "eski hâline döndürüldü" if restored else "ESKİ HÂLİNE DÖNDÜRÜLEMEDİ"
         raise ProtocolError(f"{e}; {state}, yedek: {files}") from e
     return Result(label, True, saved)
+
+
+class Draft:
+    """Ayarların bellekteki kopyası. set_* fonksiyonları klavye yerine buna uygulanabilir (backups=None);
+    biriken değişiklikler apply ile tek işlemde yazılır."""
+
+    def __init__(self, kb, info):
+        areas = {get: info[size] if size else 64 for get, _, size in AREAS.values()}
+        fixed = {GET_DEFAULT_KEYS: info["keymap_bytes"], GET_DEFAULT_FN_KEYS: info["keymap_bytes"],
+                 GET_DEFAULT_FUNCTION: info["function_bytes"], GET_FN_LOCKS: FN_LOCKS_BYTES}
+        self.data = {cmd: kb.read(cmd, size) for cmd, size in (areas | fixed).items()}
+        self.original = dict(self.data)
+
+    def read(self, cmd, total):
+        return self.data[cmd][:total]
+
+    def write(self, cmd, data):
+        self.data[next(get for get, put, _ in AREAS.values() if put == cmd)] = bytes(data)
+
+    def revert(self):
+        self.data = dict(self.original)
+
+    def changes(self):
+        """[(alan, klavyedeki, taslaktaki), ...]"""
+        return [(name, self.original[get], self.data[get]) for name, (get, _, _) in AREAS.items() if self.original[get] != self.data[get]]
+
+    def apply(self, kb, info, backups, label="arayüzdeki değişiklikler"):
+        """Taslağı klavyeye yazar. Fonksiyon alanında yalnız değiştirilen byte'lar yazılır (Fn kısayolları da onu değiştirir);
+        öbür alanlar taslak alındığından beri değişmişse reddeder."""
+        stale = ProtocolError("klavyedeki ayarlar bu sırada değişti, yenileyin")
+        if kb.read(GET_PROFILE, 1) != self.original[GET_PROFILE][:1]:
+            raise stale
+        steps = []
+        for name, old, new in self.changes():
+            now = read_area(kb, info, name)
+            if name == "function":
+                old, new = now, patched(now, {i: b for i, _, b in changes(old, new)})
+            elif now != old:
+                raise stale
+            steps.append((name, old, new))
+        result = commit(kb, info, label, steps, backups)
+        for name, _, new in steps:
+            self.data[AREAS[name][0]] = new
+        self.original = dict(self.data)
+        return result
 
 
 def patch_function(kb, info, label, patch, backups):
