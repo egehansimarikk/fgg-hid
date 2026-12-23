@@ -25,8 +25,11 @@ read() yalnızca READ_COMMANDS, write() yalnızca WRITE_COMMANDS içindekileri k
 ve firmware (0xB1-0xB7) komutları bilerek yoktur.
 """
 import argparse
+import collections
+import contextlib
 import ctypes
 import ctypes.util
+import fcntl
 import os
 import pathlib
 import re
@@ -38,6 +41,7 @@ VID = 0x28E9
 PID = 0x3256                      # 12886, MAD 60 V2 (kaynaktaki proje adı: MK653)
 USAGE_PAGE, USAGE = 0xFF87, 0x20  # komut arayüzü
 REPORT_ID = 0x06
+EVENT_REPORT_ID = 0x07            # canlı test ve kalibrasyon ölçümleri: 2 byte
 REPORT_SIZE = 64                  # report ID + 63 byte
 HEADER_SIZE = 7                   # cmd, addrL, addrH, len, sumL, sumH, result
 CHUNK = REPORT_SIZE - 1 - HEADER_SIZE  # 56
@@ -52,7 +56,8 @@ READ_COMMANDS = {GET_DEVICE_INFO, GET_FUNCTION, GET_DEFAULT_KEYS, GET_KEYS, GET_
                  GET_PROFILE, GET_FN_KEYS, GET_TRAVEL, GET_ADVANCED, GET_FIRMWARE, GET_COLORS, GET_MACROS}
 
 SET_FUNCTION, SET_KEYS, SET_PROFILE, SET_TRAVEL, SET_ADVANCED, SET_COLORS = 0x15, 0x18, 0x31, 0x39, 0x3B, 0x1A
-WRITE_COMMANDS = {SET_FUNCTION, SET_KEYS, SET_PROFILE, SET_TRAVEL, SET_ADVANCED, SET_COLORS, SET_MACROS}
+SET_FN_KEYS = 0x34
+WRITE_COMMANDS = {SET_FUNCTION, SET_KEYS, SET_FN_KEYS, SET_PROFILE, SET_TRAVEL, SET_ADVANCED, SET_COLORS, SET_MACROS}
 
 # Yazılabilen alanlar: ad -> (okuma, yazma, parse_device_info'daki boy). Sıra yazma sırasıdır: tuşlar, gösterdikleri kayıtlardan sonra.
 AREAS = {
@@ -62,6 +67,7 @@ AREAS = {
     "advanced": (GET_ADVANCED, SET_ADVANCED, "advanced_bytes"),
     "macros": (GET_MACROS, SET_MACROS, "macro_bytes"),
     "keys": (GET_KEYS, SET_KEYS, "keymap_bytes"),
+    "fn_keys": (GET_FN_KEYS, SET_FN_KEYS, "keymap_bytes"),
     "profile": (GET_PROFILE, SET_PROFILE, None),               # 1 byte
 }
 
@@ -150,9 +156,29 @@ def _load_hidapi():
     return lib
 
 
+@contextlib.contextmanager
+def device_lock(timeout=5.0):
+    """Oku-değiştir-yaz işlemi sürerken başka bir fgg-hid sürecinin (CLI ya da arayüz) araya girmesini önler."""
+    folder = os.environ.get("XDG_RUNTIME_DIR")
+    path = pathlib.Path(folder) if folder else backup_dir()
+    path.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    with open(path / "fgg-hid.lock", "w") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise ProtocolError("klavyeyi başka bir fgg-hid penceresi ya da komutu kullanıyor") from None
+                time.sleep(0.05)
+        yield
+
+
 class Keyboard:
     def __init__(self, vid=VID, pid=PID, verbose=False):
         self.lib, self.verbose, self.dev = _load_hidapi(), verbose, None
+        self.events = collections.deque(maxlen=4096)              # okunmayı bekleyen ölçümler
         self.path, self.name = self._find(vid, pid)
         self.dev = self.lib.hid_open_path(self.path)
         if not self.dev:
@@ -180,21 +206,36 @@ class Keyboard:
             self.lib.hid_close(self.dev)
             self.dev = None
 
+    def _receive(self, timeout):
+        """Sıradaki raporu verir, süre dolarsa None. Ölçümler self.events'e ayrılır."""
+        buf = ctypes.create_string_buffer(REPORT_SIZE)
+        n = self.lib.hid_read_timeout(self.dev, buf, REPORT_SIZE, max(0, int(timeout * 1000)))
+        if n < 0:
+            raise ProtocolError(f"okuma hatası: {self.lib.hid_error(self.dev)}")
+        if n >= 3 and buf.raw[0] == EVENT_REPORT_ID:
+            self.events.append((buf.raw[1], buf.raw[2]))
+        return buf.raw[:n] if n else None
+
+    def read_event(self, timeout):
+        """Sıradaki ölçüm (b0, b1); süre dolarsa None."""
+        deadline = time.monotonic() + timeout
+        while not self.events and (left := deadline - time.monotonic()) > 0:
+            self._receive(left)
+        return self.events.popleft() if self.events else None
+
     def _transact(self, frame, timeout):
+        while self._receive(0):                                   # başka bir sürecin komutuna gelmiş eski yanıtlar
+            pass
         report = to_report(frame)
         if self.verbose:
             print("->", report.hex(" "), file=sys.stderr)
         if self.lib.hid_write(self.dev, report, len(report)) < 0:
             raise ProtocolError(f"yazma hatası: {self.lib.hid_error(self.dev)}")
-        buf = ctypes.create_string_buffer(REPORT_SIZE)
         deadline = time.monotonic() + timeout
         while (left := deadline - time.monotonic()) > 0:
-            n = self.lib.hid_read_timeout(self.dev, buf, REPORT_SIZE, max(1, int(left * 1000)))
-            if n < 0:
-                raise ProtocolError(f"okuma hatası: {self.lib.hid_error(self.dev)}")
-            r = buf.raw[:n]
+            r = self._receive(left) or b""
             # Aynı hidraw düğümünden NKRO/medya/fare raporları (2-5) da gelir; onları atla.
-            if n > HEADER_SIZE and r[0] == REPORT_ID and r[1:4] == frame[:3]:
+            if len(r) > HEADER_SIZE and r[0] == REPORT_ID and r[1:4] == frame[:3]:
                 if self.verbose:
                     print("<-", r.hex(" "), file=sys.stderr)
                 if r[7] != RESULT_OK:
@@ -528,6 +569,19 @@ def read_area(kb, info, name):
     return kb.read(get_cmd, info[size]) if size else kb.read(get_cmd, 64)[:1]
 
 
+class Result(NamedTuple):
+    label: str
+    written: bool                 # False: zaten istenen hâldeydi
+    backups: list
+
+
+def print_result(result):
+    if result.written:
+        print(f"\n{result.label}: yazıldı, geri okunarak doğrulandı\nyedek: " + ", ".join(map(str, result.backups)))
+    else:
+        print(f"\n{result.label}: zaten ayarlı, yazılmadı")
+
+
 def commit(kb, info, label, steps, backups):
     """Bütün ayar yazmaları buradan geçer: yedekle, sırayla yaz, geri oku; bir sorun çıkarsa hepsini geri al.
 
@@ -537,8 +591,7 @@ def commit(kb, info, label, steps, backups):
         raise ProtocolError("yazma yalnızca MAD 60 V2 için açık, bu model denenmedi")
     steps = [s for s in steps if s[1] != s[2]]
     if not steps:
-        print(f"\n{label}: zaten ayarlı, yazılmadı")
-        return
+        return Result(label, False, [])
     backups.mkdir(parents=True, exist_ok=True)
     stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10**9:09}"
     profile = kb.read(GET_PROFILE, 64)[0] + 1
@@ -563,7 +616,7 @@ def commit(kb, info, label, steps, backups):
                 restored = False
         state = "eski hâline döndürüldü" if restored else "ESKİ HÂLİNE DÖNDÜRÜLEMEDİ"
         raise ProtocolError(f"{e}; {state}, yedek: {files}") from e
-    print(f"\n{label}: yazıldı, geri okunarak doğrulandı\nyedek: {files}")
+    return Result(label, True, saved)
 
 
 def patch_function(kb, info, label, patch, backups):
@@ -572,26 +625,26 @@ def patch_function(kb, info, label, patch, backups):
     new = bytearray(old)
     for i, byte in patch.items():
         new[i] = byte
-    commit(kb, info, label, [("function", old, bytes(new))], backups)
+    return commit(kb, info, label, [("function", old, bytes(new))], backups)
 
 
 def set_light(kb, info, command, value, backups):
     patch = light_patch(info, command, value)
     label = f"{command} {value}" + (f" ({EFFECTS[patch[EFFECT]]})" if EFFECT in patch else "")
-    patch_function(kb, info, label, patch, backups)
+    return patch_function(kb, info, label, patch, backups)
 
 
 def set_polling(kb, info, rate, backups):
     if rate not in POLLING:
         raise ProtocolError("polling " + "|".join(reversed(POLLING)) + " olmalı")
-    patch_function(kb, info, f"polling {rate}", {POLLING_BYTE: POLLING[rate]}, backups)
+    return patch_function(kb, info, f"polling {rate}", {POLLING_BYTE: POLLING[rate]}, backups)
 
 
 def set_profile(kb, info, number, backups):
     """Kullanıcıya 1-3, cihazda 0-2. Profil değişince bütün ayar alanları da o profilinkiler olur."""
     if number not in ("1", "2", "3"):
         raise ProtocolError("profil 1-3 arasında olmalı")
-    commit(kb, info, f"profil {number}", [("profile", read_area(kb, info, "profile"), bytes([int(number) - 1]))], backups)
+    return commit(kb, info, f"profil {number}", [("profile", read_area(kb, info, "profile"), bytes([int(number) - 1]))], backups)
 
 
 def set_travel(kb, info, key, backups, **values):
@@ -603,7 +656,7 @@ def set_travel(kb, info, key, backups, **values):
     start = slot * size
     patched = travel_patch(old[start:start + size], info, RT_STEP_MM[mode], **values)
     label = f"{key} travel " + " ".join(f"{k}={v}" for k, v in parse_travel_slot(patched, info["step_mm"]).items())
-    commit(kb, info, label, [("travel", old, old[:start] + patched + old[start + size:])], backups)
+    return commit(kb, info, label, [("travel", old, old[:start] + patched + old[start + size:])], backups)
 
 
 def set_socd(kb, info, key_a, key_b, backups, priority="last", off=False):
@@ -639,7 +692,7 @@ def set_socd(kb, info, key_a, key_b, backups, priority="last", off=False):
         new_area += record
     if len(new_area) > len(area):
         raise ProtocolError("gelişmiş tuş alanı dolu")
-    commit(kb, info, f"SOCD {key_a}+{key_b} " + ("kapalı" if off else priority), [
+    return commit(kb, info, f"SOCD {key_a}+{key_b} " + ("kapalı" if off else priority), [
         ("advanced", area, bytes(new_area.ljust(len(area), b"\0"))),
         ("keys", keys, bytes(new_keys)),
     ], backups)
@@ -654,15 +707,14 @@ def macro_slot(number):
 def replace_macro(kb, info, number, events, label, backups):
     slot, old = macro_slot(number), read_area(kb, info, "macros")
     macros = parse_macros(old)
-    if macros[slot] != events:
-        macros[slot] = events
-        commit(kb, info, label, [("macros", old, format_macros(macros, len(old)))], backups)
-    else:
-        print(f"\n{label}: zaten ayarlı, yazılmadı")
+    if macros[slot] == events:
+        return Result(label, False, [])
+    macros[slot] = events
+    return commit(kb, info, label, [("macros", old, format_macros(macros, len(old)))], backups)
 
 
 def set_macro(kb, info, number, words, backups, delay=20):
-    replace_macro(kb, info, number, parse_macro_words(words, delay), f"M{number} = {' '.join(words)}", backups)
+    return replace_macro(kb, info, number, parse_macro_words(words, delay), f"M{number} = {' '.join(words)}", backups)
 
 
 def bound_keys(kb, info):
@@ -680,7 +732,7 @@ def clear_macro(kb, info, number, backups):
     slot = macro_slot(number)
     if users := [name for name, t in bound_keys(kb, info) if t[1] == slot]:
         raise ProtocolError(f"M{number} şu tuşlara bağlı, önce onları ayırın: " + ", ".join(users))
-    replace_macro(kb, info, number, [], f"M{number} silindi", backups)
+    return replace_macro(kb, info, number, [], f"M{number} silindi", backups)
 
 
 def bind_macro(kb, info, key, number, backups, mode="once", count=None):
@@ -694,7 +746,7 @@ def bind_macro(kb, info, key, number, backups, mode="once", count=None):
     if not parse_macros(read_area(kb, info, "macros"))[slot]:
         raise ProtocolError(f"M{number} boş, önce: macro set {number} …")
     triplet = bytes((MACRO, slot, MACRO_MODES[mode]) if count is None else (MACRO_COUNTED, slot, count))
-    commit(kb, info, f"{key} -> {binding_text(triplet)}", [("keys", old, old[:start] + triplet + old[start + 3:])], backups)
+    return commit(kb, info, f"{key} -> {binding_text(triplet)}", [("keys", old, old[:start] + triplet + old[start + 3:])], backups)
 
 
 def unbind_macro(kb, info, key, backups):
@@ -702,7 +754,7 @@ def unbind_macro(kb, info, key, backups):
     start = find_slot(default, key) * 3
     if old[start] not in (MACRO, MACRO_COUNTED):
         raise ProtocolError(f"{key} bir makroya bağlı değil")
-    commit(kb, info, f"{key} varsayılana döndü", [("keys", old, old[:start] + default[start:start + 3] + old[start + 3:])], backups)
+    return commit(kb, info, f"{key} varsayılana döndü", [("keys", old, old[:start] + default[start:start + 3] + old[start + 3:])], backups)
 
 
 def show_macros(kb, info):
@@ -742,9 +794,7 @@ def set_key_colors(kb, info, assignments, backups):
                 slots = [find_slot(default, name)]
             for slot in slots:
                 new[slot * 3:slot * 3 + 3] = rgb
-    commit(kb, info, "keycolor " + " ".join(assignments), [("colors", old, bytes(new))], backups)
-    if read_area(kb, info, "function")[EFFECT] != CUSTOM_EFFECT:
-        print(f"renkler efekt {CUSTOM_EFFECT} seçiliyken görünür: effect {CUSTOM_EFFECT}")
+    return commit(kb, info, "keycolor " + " ".join(assignments), [("colors", old, bytes(new))], backups)
 
 
 class Backup(NamedTuple):
@@ -820,7 +870,7 @@ def restore(kb, info, which, backups):
         broken = lambda areas: empty_bindings(areas["keys"] + fn, areas["macros"])
         if broken(now | after) - broken(now):
             raise ProtocolError("bu yedek bir tuşu boş bir makroya bağlı bırakır; önce tuşu ayırın (macro unbind) ya da makroyu yükleyin")
-    commit(kb, info, f"yedek {backup.id} ({'+'.join(sorted(backup.files))})", steps, backups)
+    return commit(kb, info, f"yedek {backup.id} ({'+'.join(sorted(backup.files))})", steps, backups)
 
 
 def selftest():
@@ -888,33 +938,34 @@ def parse_args():
 
 
 def run(kb, info, a):
+    """Komutu çalıştırır; ayar yazan komutlar Result döndürür."""
     backups = backup_dir()
     if a.command in LIGHT_COMMANDS:
-        set_light(kb, info, a.command, a.value, backups)
+        return set_light(kb, info, a.command, a.value, backups)
     elif a.command == "profile":
-        set_profile(kb, info, a.value, backups)
+        return set_profile(kb, info, a.value, backups)
     elif a.command == "polling":
-        set_polling(kb, info, a.value, backups)
+        return set_polling(kb, info, a.value, backups)
     elif a.command == "keycolor":
-        set_key_colors(kb, info, a.assignments, backups)
+        return set_key_colors(kb, info, a.assignments, backups)
     elif a.command == "restore":
-        restore(kb, info, a.which, backups) if a.which else show_backups(kb, info, backups)
+        return restore(kb, info, a.which, backups) if a.which else show_backups(kb, info, backups)
     elif a.command == "travel":
-        set_travel(kb, info, a.key, backups, press=a.press, release=a.release, rt=None if a.rt is None else a.rt == "on",
+        return set_travel(kb, info, a.key, backups, press=a.press, release=a.release, rt=None if a.rt is None else a.rt == "on",
                    rt_press=a.rt_press, rt_release=a.rt_release)
     elif a.command == "macro":
         if a.action == "set":
-            set_macro(kb, info, a.number, a.words, backups, a.delay)
+            return set_macro(kb, info, a.number, a.words, backups, a.delay)
         elif a.action == "clear":
-            clear_macro(kb, info, a.number, backups)
+            return clear_macro(kb, info, a.number, backups)
         elif a.action == "bind":
-            bind_macro(kb, info, a.key, a.number, backups, a.mode, a.count)
+            return bind_macro(kb, info, a.key, a.number, backups, a.mode, a.count)
         elif a.action == "unbind":
-            unbind_macro(kb, info, a.key, backups)
+            return unbind_macro(kb, info, a.key, backups)
         else:
             show_macros(kb, info)
     elif a.command == "socd":
-        set_socd(kb, info, a.key_a, a.key_b, backups, a.priority, a.off)
+        return set_socd(kb, info, a.key_a, a.key_b, backups, a.priority, a.off)
     else:
         show("cihaz bilgisi", info.items())
         if a.command == "dump":
@@ -929,9 +980,14 @@ def main():
         return selftest()
     try:
         with Keyboard(pid=getattr(a, "pid", PID), verbose=getattr(a, "verbose", False)) as kb:
-            info = parse_device_info(kb.read(GET_DEVICE_INFO, 64))
-            print(f"{kb.name}  ({kb.path.decode()})")
-            run(kb, info, a)
+            # watch yalnız okur ve uzun sürer; kilidi tutarsa öbür programları bekletir
+            with contextlib.nullcontext() if a.command == "watch" else device_lock():
+                info = parse_device_info(kb.read(GET_DEVICE_INFO, 64))
+                print(f"{kb.name}  ({kb.path.decode()})")
+                if result := run(kb, info, a):
+                    print_result(result)
+                if a.command == "keycolor" and read_area(kb, info, "function")[EFFECT] != CUSTOM_EFFECT:
+                    print(f"renkler efekt {CUSTOM_EFFECT} seçiliyken görünür: effect {CUSTOM_EFFECT}")
     except KeyboardInterrupt:
         print()
     except ProtocolError as e:

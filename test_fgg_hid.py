@@ -1,7 +1,13 @@
 """Yazma yolunun donanımsız testleri: python3 -m unittest"""
+import collections
+import ctypes
+import os
 import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
+import unittest.mock
 
 import fgg_hid as f
 
@@ -24,7 +30,7 @@ def keymap():
 
 class FakeKeyboard(f.Keyboard):
     """Çerçeveleri hidapi yerine bellekteki alanlara uygular."""
-    AREAS = {0x15: 0x14, 0x18: 0x17, 0x31: 0x30, 0x39: 0x38, 0x3B: 0x3A, 0x1A: 0x19, 0x1C: 0x1B}   # yazma -> okuma komutu
+    AREAS = {0x15: 0x14, 0x18: 0x17, 0x31: 0x30, 0x39: 0x38, 0x3B: 0x3A, 0x1A: 0x19, 0x1C: 0x1B, 0x34: 0x33}   # yazma -> okuma komutu
 
     def __init__(self, corrupt=None, fail_on=None):
         self.areas = {0x14: bytearray(FUNCTION), 0x16: keymap(), 0x17: keymap(), 0x30: bytearray(64),
@@ -145,10 +151,66 @@ class Commit(WriteCase):
         self.assertEqual(kb.areas[0x14], FUNCTION)
 
     def test_write_refuses_commands_outside_the_list(self):
-        for cmd in (0x20, 0xB1, 0xB7, 0x1B, 0x34, 0x37):
+        for cmd in (0x20, 0xB1, 0xB7, 0x1B, 0x36, 0x37):
             with self.assertRaises(ValueError):
                 self.kb.write(cmd, FUNCTION)
         self.assertEqual(self.kb.frames, [])
+
+    def test_result_tells_what_was_written(self):
+        done = f.set_light(self.kb, INFO, "brightness", "1", self.backups)
+        self.assertEqual((done.label, done.written, [p.parent for p in done.backups]), ("brightness 1", True, [self.backups]))
+        again = f.set_light(self.kb, INFO, "brightness", "1", self.backups)
+        self.assertEqual((again.written, again.backups), (False, []))
+
+
+class FakeHid:
+    """hidapi yerine: yazılan her rapora sıradaki yanıt kuyruğa girer."""
+
+    def __init__(self, queue=(), replies=()):
+        self.queue, self.replies = collections.deque(queue), collections.deque(replies)
+
+    def hid_write(self, dev, report, size):
+        if self.replies:
+            self.queue.extend(self.replies.popleft())
+        return size
+
+    def hid_read_timeout(self, dev, buf, size, timeout):
+        if not self.queue:
+            return 0
+        report = self.queue.popleft()
+        ctypes.memmove(buf, report, len(report))
+        return len(report)
+
+    def hid_error(self, dev):
+        return "hata"
+
+
+class Transport(unittest.TestCase):
+    def keyboard(self, **kwargs):
+        kb = f.Keyboard.__new__(f.Keyboard)
+        kb.lib, kb.dev, kb.verbose, kb.events = FakeHid(**kwargs), 1, False, collections.deque()
+        return kb
+
+    def reply(self, data):
+        return bytes([6, 0x30, 0, 0, len(data), 0, 0, 0x55]) + data.ljust(56, b"\0")
+
+    def test_stale_reply_of_another_program_is_ignored(self):
+        kb = self.keyboard(queue=[self.reply(b"\x01")], replies=[[self.reply(b"\x02")]])
+        self.assertEqual(kb.read(f.GET_PROFILE, 1), b"\x02")
+
+    def test_events_are_kept_while_waiting_for_a_reply(self):
+        kb = self.keyboard(queue=[b"\x07\x1c\x41", b"\x02\0\0"], replies=[[b"\x07\x1c\x42", self.reply(b"\x00")], []])
+        kb.read(f.GET_PROFILE, 1)
+        self.assertEqual([kb.read_event(0.01) for _ in range(3)], [(0x1C, 0x41), (0x1C, 0x42), None])
+
+    def test_lock_keeps_two_processes_apart(self):
+        code = "import fgg_hid as f\ntry:\n  with f.device_lock(0.1): print('girdi')\nexcept f.ProtocolError: print('bekledi')"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ | {"XDG_RUNTIME_DIR": tmp}
+            run = lambda: subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True).stdout.strip()
+            with unittest.mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": tmp}), f.device_lock():
+                self.assertEqual(run(), "bekledi")
+            self.assertEqual(run(), "girdi")
 
 
 class KeyNames(unittest.TestCase):
