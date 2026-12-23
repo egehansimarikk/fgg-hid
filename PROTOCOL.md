@@ -1,6 +1,6 @@
 # FGG HUB V2 klavye HID protokolü
 
-Kaynak: FGG HUB V2'nin ana JS paketi (173 008 satır). Denenen cihaz: MAD 60 V2, `28E9:3256`, firmware 1.19.
+Kaynak: FGG HUB V2'nin ana JS paketi (173 008 satır); makro ve ışık yönü için FGG HUB 1.2.19 masaüstü paketi. Denenen cihaz: MAD 60 V2, `28E9:3256`, firmware 1.19.
 
 Güven işaretleri:
 
@@ -8,7 +8,7 @@ Güven işaretleri:
 - **[K]** kaynak kodda açıkça yazıyor, cihazda denenmedi
 - **[Ç]** çıkarım, kullanmadan önce doğrulayın
 
-**Yazma** komutlarından şunlar cihazda denendi [D]: `0x15` (ışık, byte 1–3 ve 5–8; polling, byte 45), `0x18` ve `0x3B` (SOCD çifti), `0x1A` (CapsLock'un özel rengi), `0x31` (profil), `0x39` (travel ve RT). Diğer bütün yazma yapıları [K] düzeyindedir.
+**Yazma** komutlarından şunlar cihazda denendi [D]: `0x15` (ışık, byte 1–8; polling, byte 45), `0x18` ve `0x3B` (SOCD çifti), `0x1A` (CapsLock'un özel rengi), `0x1C` (makrolar), `0x18` ile CapsLock'a makro atama, `0x31` (profil), `0x39` (travel ve RT). Diğer bütün yazma yapıları [K] düzeyindedir.
 
 ## 1. HID bağlantısı
 
@@ -87,6 +87,7 @@ sum = (cmd + addrL + addrH + len + Σdata) & 0xFFFF
 | `0x16` | getKeyboard | okuma | varsayılan tuş haritası [384] [D] |
 | `0x17` / `0x18` | getkeyMessage / setkeyMessage | okuma / yazma | ana katman [384] [okuma ve yazma D] |
 | `0x19` / `0x1A` | get/setCustomLightMessage | okuma / yazma | özel RGB [384], bkz. 3.6 [okuma ve yazma D] |
+| `0x1B` / `0x1C` | gethongMessage / sethongMessage | okuma / yazma | makrolar [2048], bkz. 3.8 [okuma ve yazma D] |
 | `0x1D` | syncLightSetting | yazma | canlı RGB karesi |
 | `0x1E` | closetbLightSetting | okuma | 64, canlı RGB modundan çıkar |
 | `0x20` | restKeyBoard | yazma | `01` = **fabrika ayarlarına dön** |
@@ -116,7 +117,7 @@ sum = (cmd + addrL + addrH + len + Σdata) & 0xFFFF
 
 ### Tabloda var, bu dosyada kullanılmıyor
 
-`0x10` beginConnect, `0x11` endConnect, `0x13` setDeviceMessage, `0x1B`/`0x1C` makro okuma/yazma, `0x1F` pil, `0x40`–`0x42` ekran verisi, `0x86` sıfır noktası voltajı. Mekanik klavye DFU'su için `0x00`–`0x04`, `0x10`, `0x20` ve `0x55` ayrı anlamlarla yeniden kullanılıyor.
+`0x10` beginConnect, `0x11` endConnect, `0x13` setDeviceMessage, `0x1F` pil, `0x40`–`0x42` ekran verisi, `0x86` sıfır noktası voltajı. Mekanik klavye DFU'su için `0x00`–`0x04`, `0x10`, `0x20` ve `0x55` ayrı anlamlarla yeniden kullanılıyor.
 
 Fareler aynı çerçeveyi **farklı komut numaralarıyla** kullanır: ör. `0x15`/`0x16` ayar oku/yaz, `0x18`/`0x19` tuş, `0x1D` sıfırlama, `0x1F`/`0x20` profil, `0x25`/`0x26` travel. Fareye klavye komutu göndermeyin.
 
@@ -165,7 +166,7 @@ Ana, Fn, Mac ve Mac Fn katmanlarının hepsi aynı biçimdedir: 128 slot × 3 by
 | `0x40` | fare tuşu | `01` sol, `02` sağ, `04` orta, `08` geri, `10` ileri |
 | `0x41`–`0x43` | fare hareketi, tekerlek, seri tıklama | bu dosyada kodlayıcısı yok |
 | `0x44` / `0x46` | DPI | `01` artır, `02` azalt, `03` döngü |
-| `0x50` / `0x51` | makro (sayısız / sayılı) | eksik, bkz. 5 |
+| `0x50` / `0x51` | makro (kipli / sayılı) | makro yuvası (0–19), kip ya da tekrar sayısı; bkz. 3.8 |
 | `0x60`, `0x62` | firmware işlevi, basılı tutmalı kablosuz işlev | `60 01 00` = **Fn tuşu** |
 | `0x70` | kombinasyon | modifier, HID usage (`70 01 06` = Ctrl+C) |
 | `0x80`–`0x85` | gelişmiş tuş | kayıt ofseti u16 LE, bkz. 3.4 |
@@ -273,7 +274,7 @@ Ofsetler veri alanına göredir. Boyu cihaz bilgisinin 47. byte'ından gelir. [o
 | 1 | ışık efekti [D] | 0–18, 3.6'daki liste |
 | 2 | parlaklık [D] | 0–4, büyük değer daha parlak |
 | 3 | hız [D] | 0–4, **ters**: Fn+X (hız artır) değeri azaltır, Fn+Z artırır |
-| 4 | yön [Ç] | |
+| 4 | yön [D: yazma, K: anlam] | 0 = saat yönü simgesi, 1 = tersi |
 | 5 | renk kipi [D] | 1 = çok renkli, 0 = tek renk |
 | 6–8 | R, G, B [D] | |
 | 9 | hazır renk numarası [D] | 0 = kırmızı, 1 = turuncu (`FF 60 00`) … |
@@ -293,7 +294,7 @@ Ofsetler veri alanına göredir. Boyu cihaz bilgisinin 47. byte'ından gelir. [o
 | 63 | performans modu | bu cihazda `3` = 0,02 mm, `2` = 0,01, `1` = 0,005, `0` = 0,001 |
 | 76 | logo/yan ışık müzik eşlemesi | alanı 64 byte'tan uzun cihazlarda |
 
-Işık alanı (1–9) bu dosyada **hiç yazılmıyor**. Yorum, Fn tuşlarıyla ayar değiştirilip klavyeden okunan verilere dayanır:
+Işık alanının (1–9) yorumu, yön dışında Fn tuşlarıyla ayar değiştirilip klavyeden okunan verilere dayanır:
 
 ```
 fabrika   00 00 04 02 00 01 FF 00 00 00
@@ -309,7 +310,7 @@ Fn+A  byte 2: 03 → 02      Fn+Q  byte 2: 02 → 03
 Fn+X  byte 3: 02 → 01      Fn+Z  byte 3: 01 → 02
 ```
 
-Byte 4 (yön) için bu klavyenin Fn katmanında tuş yok, bu yüzden denenmedi.
+Byte 4 (yön) için bu klavyenin Fn katmanında tuş yok. Anlamı 1.2.19 kaynağından: `handleLightTrendChange` byte 4'e 0 ya da 1 yazar. 0 → 1 → 0 cihaza yazılıp geri okundu, başka byte değişmedi [D]. Uygulamanın önizlemesinde yön yalnızca 0–3 (dalga, bulut, neon, girdap) ve 14 (yayılma) efektlerini etkiler; klavyedeki görünüşü gözle karşılaştırılmadı.
 
 **Yazma örneği** [D], parlaklık 3 → 1 (alanın tamamı iki parçada gider, yanıt gönderilen veriyi result `55` ile yineler):
 
@@ -352,6 +353,45 @@ Biçim `07 b0 b1`. `b1 = 0x10` ise senkron bildirimidir, `b0` türü verir:
 
 Travel testinde (`0x36`) `b0` tuş indeksidir. Bir ölçüm iki raporla gelir, ikisinde de `b1` bit 6 = 1: ilki alt 6 bit, ikincisi üst 6 bit. Travel = `(üst<<6 | alt) × adım`. Kalibrasyonda (`0x37`) `b1` bit 7 = 1 ise parçalar 7'şer bittir; `b1 = 0x24` o tuşun kalibrasyonu tamam demektir.
 
+### 3.8 Makrolar (`0x1B` / `0x1C`)
+
+Kaynak: 1.2.19 paketinde `index-n38yoPP9.js`, `formatHongRect` ve `applyHongMacroMapping`. Alanın boyu cihaz bilgisinin 5. byte'ı × 256'dır (burada 2048) ve hep bütün olarak yazılır. Çok byte'lı alanlar u16 LE. Hiç makro yazılmamış klavyede alan tamamen sıfırdır [D].
+
+| Ofset | Alan |
+|---|---|
+| 0–1 | işaret `AA 55` |
+| 2–3 | alanın boyu |
+| 4–5 | yuva sayısı; uygulama hep 20 yazar (M1–M20) |
+| 6–7 | 0 |
+| 8 + 2n | n. yuvanın alan içindeki başlangıç ofseti, boşsa 0 |
+
+Dolu her yuva: `olay sayısı (u16), 00 00`, sonra 4 byte'lık olaylar `msL msH kod tür`.
+
+- `ms`: **bu olaydan sonraki** bekleme, 1–65535.
+- `tür`: bit 7 = 1 basış, 0 bırakış. Alt bitler: `1` = HID usage, `2` = modifier maskesi, `3` = fare tuşu maskesi.
+
+Örnek, M1 = Ctrl+C, 20 ms aralıkla:
+
+```
+AA 55 00 08 14 00 00 00  30 00 (sonra 38 sıfır)
+04 00 00 00  14 00 01 82  14 00 06 81  14 00 06 01  14 00 01 02
+```
+
+**Tuşa atama:** Ana katmanda slota `[tür, yuva, değer]` konur ve `0x18` ile yazılır. Yuva numarası 0'dan başlar; makro uzunluğu değişince tuşları yeniden yazmak gerekmez.
+
+| Üçlü | Anlam |
+|---|---|
+| `50 yuva 00` | bir kez çal |
+| `50 yuva 01` | basılıyken döner, bırakınca turu bitirir |
+| `50 yuva 02` | bir basış başlatır, ikincisi durdurur |
+| `50 yuva 03` | basılıyken döner, bırakınca hemen durur |
+| `51 yuva n` | n kez çal, 1–255 |
+
+- Alanın yazılması, beş atama biçimi (CapsLock) ve silme cihazda geri okunarak doğrulandı [D]. Kiplerin tuşa basınca davranışı uygulamadaki açıklamalardan alındı [K].
+- Uygulama gelişmiş tuşa ve boş makroya atama yapmaz; makro silinince o anki katmanda ona bağlı tuşları varsayılana döndürür.
+- Uygulama `0x1B` ile yalnızca ilk 256 byte'ı okur [K]. Bundan uzun makrolar varken uygulamada makro kaydetmek onları bozabilir.
+- Makroların profile göre ayrı tutulup tutulmadığı denenmedi.
+
 ## 4. Örnek kod
 
 [`fgg_hid.py`](fgg_hid.py), sistemdeki `libhidapi-hidraw` dışında bağımlılık istemez. Bütün yazmalar tek yoldan (`commit`) geçer: değişecek alanlar `~/.local/state/fgg-hid/` altına yedeklenir, yazılır, geri okunup byte byte karşılaştırılır; fark ya da hata çıkarsa hepsi geri alınır. SOCD iki alana (`0x3B`, `0x18`) yazdığı için ikisi tek işlem sayılır.
@@ -365,10 +405,13 @@ Script uygulamadan daha katıdır: release > press, press + alt deadzone > 3,4 m
 ./fgg_hid.py brightness 2 # parlaklık, 0-4
 ./fgg_hid.py speed 3      # efekt hızı, 0-4 (büyük = hızlı; cihaza 4 - değer yazılır)
 ./fgg_hid.py effect 9     # efekt, 0-18 (3.6'daki liste)
+./fgg_hid.py direction ccw # efekt yönü, cw | ccw
 ./fgg_hid.py color ff6000 # tek renk; çok renkli için: color rainbow
 ./fgg_hid.py keycolor all=000000 w,a,s,d=00ff00   # tuş başına renk, efekt 17'de görünür
 ./fgg_hid.py travel w --press 0.4 --release 0.2 --rt on --rt-press 0.2 --rt-release 0.2   # mm
 ./fgg_hid.py socd a d     # Snap Tap; --priority last|neutral|first|second, kaldırmak için --off
+./fgg_hid.py macro set 1 lctrl+c 100ms lctrl+v   # M1'i yaz; listelemek için: macro
+./fgg_hid.py macro bind caps 1   # --mode once|hold|toggle|hold-cut ya da --count N; ayırmak için: macro unbind caps
 ./fgg_hid.py profile 2    # 1-3 (cihazda 0-2)
 ./fgg_hid.py polling 8k   # 1k|2k|4k|8k
 ./fgg_hid.py restore      # yedekleri listele; restore 1 en yenisini geri yükler
@@ -385,9 +428,6 @@ Taşıma katmanı (`sendReport`, `buildPacket`, `executeHidCommand`) bu dosyada 
 
 | Dosya | İçinde aranacak | Neyi tamamlar |
 |---|---|---|
-| `index-DcFd58On.js` (LightEffectPage) | `useFunctionalAreaPatch`, `setFunctionalAreaInfo`, `setCustomLightData` | byte 4'ün (yön) kesin anlamı, logo ve yan ışık byte'ları |
-| `index-CYJPZmsF.js` (PressKeyPage) | `gethongMessage`, `sethongMessage`, `MACRO_NO_COUNT`, `MACRO_WITH_COUNT` | makro biçimi (`0x1B`/`0x1C`) ve `0x50`/`0x51` byte'ları |
+| `index-DcFd58On.js` (LightEffectPage) | `useFunctionalAreaPatch`, `setFunctionalAreaInfo`, `setCustomLightData` | logo ve yan ışık byte'ları |
 | `index-sAU8QEbw.js` (TouchBarPage) | `setFunctionalAreaInfo` | dokunmatik çubuk (bu klavyede yok) |
 | `KeyGyroscopeModeCard-Bjir6W8p.js` | `useFunctionalAreaPatch` | jiroskop (yalnızca PID `0x3213`) |
-
-Makro kodunun PressKeyPage'de olduğu bir tahmindir: ana dosyada `0x1B`/`0x1C` hiç çağrılmıyor ve makro tuş türleri bu sayfanın kullanımına açılmış. Orada çıkmazsa diğer `index-*.js` parçalarında `sethongMessage` arayın.

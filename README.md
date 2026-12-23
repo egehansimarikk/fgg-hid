@@ -12,7 +12,8 @@ Unofficial project, not affiliated with or endorsed by the keyboard's manufactur
 
 - Actuation point, release point and Rapid Trigger, per key
 - SOCD / Snap Tap key pairs
-- Lighting: effect, brightness, speed, colour, and a custom colour per key
+- Macros: record key sequences from the command line and assign them to keys
+- Lighting: effect, brightness, speed, direction, colour, and a custom colour per key
 - Lists the automatic backups and restores any of them
 - Polling rate and onboard profile
 - Reads device info, key maps and every setting above
@@ -81,6 +82,7 @@ fgg-hid profile 2                      # 1-3; each profile has its own settings
 fgg-hid brightness 3                   # 0-4
 fgg-hid speed 2                        # 0-4, higher is faster
 fgg-hid effect 10                      # 0-18, see below
+fgg-hid direction ccw                  # cw or ccw
 fgg-hid color ff6000                   # one colour, RRGGBB
 fgg-hid color rainbow                  # multicolour
 
@@ -88,6 +90,16 @@ fgg-hid color rainbow                  # multicolour
 fgg-hid keycolor caps=ff6000
 fgg-hid keycolor all=000000 w,a,s,d=00ff00 fn=0000ff
 fgg-hid effect 17
+
+# Macros, M1-M20
+fgg-hid macro                                      # list macros and the keys they are on
+fgg-hid macro set 1 lctrl+c 100ms lctrl+v          # write M1
+fgg-hid macro set 2 lshift:down a b lshift:up --delay 10
+fgg-hid macro bind caps 1                          # play once per press
+fgg-hid macro bind caps 1 --count 3                # play 3 times (1-255)
+fgg-hid macro bind caps 1 --mode hold              # see below
+fgg-hid macro unbind caps                          # give the key its default back
+fgg-hid macro clear 1
 
 # Undo
 fgg-hid restore                        # list backups, newest first
@@ -100,6 +112,14 @@ fgg-hid travel --help                  # options of one command
 **Key names:** `a`–`z`, `0`–`9`, `esc` `tab` `caps` `enter` `backspace` `space` `menu`, `lshift` `lctrl` `lalt` `lwin` and their `r…` versions, and symbols such as `-` `[` `;`. Names follow the US (ANSI) layout. `keycolor` also accepts `fn` and `all`. Quote symbols the shell treats specially, for example `';'`.
 
 **Effects:** 0 wave, 1 cloud, 2 neon, 3 vortex, 4 flower, 5 flight, 6 rain, 7 flow, 8 colour mix, 9 breathing, 10 static, 11 ripple, 12 laser, 13 single point, 14 spread, 15 scan, 16 transition, 17 custom, 18 off.
+
+**Direction:** `cw` and `ccw` follow the clockwise and counter-clockwise icons in FGG HUB. In the app's own preview it only affects effects 0–3 and 14.
+
+**Macro steps:** `a` taps a key, `lctrl+c` taps a combination, `a:down` and `a:up` press and release separately. `100ms` sets the wait after the step before it; other waits are 20 ms unless you give `--delay`. A macro that leaves a key pressed is refused.
+
+**Macro modes:** `once` plays one time, `hold` repeats while held and finishes the round on release, `hold-cut` repeats while held and stops at once, `toggle` starts on one press and stops on the next. Only the main layer can be assigned. FGG HUB reads just the first 256 bytes of the macro area, so saving macros there may damage longer ones written here.
+
+Macro and direction writes were checked by reading them back from the keyboard. How macros play when the key is pressed, and how each direction looks, comes from the app's source and has not been checked by hand.
 
 **Travel limits:** press and release 0.1–3.4 mm, Rapid Trigger up to 3.0 mm. The Rapid Trigger step depends on the keyboard's performance mode and is 0.02 mm in mode 3.
 
@@ -140,11 +160,12 @@ Out-of-range values are refused before anything is sent. The factory-reset (`0x2
 | `14` / `15` | lighting, polling rate and other general settings, 64 bytes |
 | `17` / `18` | main key map, 3 bytes per key |
 | `19` / `1A` | custom colours, R G B per key |
+| `1B` / `1C` | macros, 2048 bytes |
 | `30` / `31` | active profile |
 | `38` / `39` | travel: actuation, Rapid Trigger, dead zones, 12 bytes per key |
 | `3A` / `3B` | advanced key records (SOCD, DKS, MT, TGL, RS, END) |
 
-[PROTOCOL.md](PROTOCOL.md) has all known commands and byte layouts, marked by how well each is verified. Macros and light direction are not covered yet.
+[PROTOCOL.md](PROTOCOL.md) has all known commands and byte layouts, marked by how well each is verified.
 
 ### Development
 
@@ -163,7 +184,8 @@ Resmî olmayan bir projedir, klavyenin üreticisiyle bağlantısı yoktur. Sorum
 
 - Tuş başına tetikleme mesafesi, bırakma mesafesi ve Rapid Trigger
 - SOCD / Snap Tap tuş çiftleri
-- Işık: efekt, parlaklık, hız, renk ve tuş başına özel renk
+- Makro: komut satırından tuş dizisi yazma ve tuşlara atama
+- Işık: efekt, parlaklık, hız, yön, renk ve tuş başına özel renk
 - Otomatik yedekleri listeleme ve istediğinizi geri yükleme
 - Polling rate ve klavye profili
 - Cihaz bilgisini, tuş haritalarını ve yukarıdaki bütün ayarları okuma
@@ -232,6 +254,7 @@ fgg-hid profile 2                      # 1-3; her profilin ayarları ayrıdır
 fgg-hid brightness 3                   # 0-4
 fgg-hid speed 2                        # 0-4, büyük değer daha hızlı
 fgg-hid effect 10                      # 0-18, aşağıya bakın
+fgg-hid direction ccw                  # cw ya da ccw
 fgg-hid color ff6000                   # tek renk, RRGGBB
 fgg-hid color rainbow                  # çok renkli
 
@@ -239,6 +262,16 @@ fgg-hid color rainbow                  # çok renkli
 fgg-hid keycolor caps=ff6000
 fgg-hid keycolor all=000000 w,a,s,d=00ff00 fn=0000ff
 fgg-hid effect 17
+
+# Makrolar, M1-M20
+fgg-hid macro                                      # makroları ve bağlı tuşları listele
+fgg-hid macro set 1 lctrl+c 100ms lctrl+v          # M1'i yaz
+fgg-hid macro set 2 lshift:down a b lshift:up --delay 10
+fgg-hid macro bind caps 1                          # her basışta bir kez çal
+fgg-hid macro bind caps 1 --count 3                # 3 kez çal (1-255)
+fgg-hid macro bind caps 1 --mode hold              # aşağıya bakın
+fgg-hid macro unbind caps                          # tuşu varsayılanına döndür
+fgg-hid macro clear 1
 
 # Geri alma
 fgg-hid restore                        # yedekleri listele, en yenisi başta
@@ -251,6 +284,14 @@ fgg-hid travel --help                  # tek bir komutun seçenekleri
 **Tuş adları:** `a`–`z`, `0`–`9`, `esc` `tab` `caps` `enter` `backspace` `space` `menu`, `lshift` `lctrl` `lalt` `lwin` ve bunların `r…` hâlleri, `-` `[` `;` gibi semboller. Adlar ABD (ANSI) düzenine göredir. `keycolor` ayrıca `fn` ve `all` kabul eder. Kabuğun özel saydığı sembolleri tırnak içinde yazın, ör. `';'`.
 
 **Efektler:** 0 dalga, 1 bulut, 2 neon, 3 girdap, 4 çiçek, 5 uçuş, 6 yağmur, 7 akış, 8 renk karışımı, 9 nefes, 10 sabit, 11 dalgacık, 12 lazer, 13 tek nokta, 14 yayılma, 15 tarama, 16 geçiş, 17 özel, 18 kapalı.
+
+**Yön:** `cw` ve `ccw`, FGG HUB'daki saat yönü ve tersi simgelerine karşılık gelir. Uygulamanın kendi önizlemesinde yalnızca 0–3 ve 14 numaralı efektleri etkiler.
+
+**Makro adımları:** `a` tuşa basıp bırakır, `lctrl+c` birlikte basar, `a:down` ve `a:up` basışı ve bırakışı ayırır. `100ms`, kendinden önceki adımdan sonraki beklemedir; diğer beklemeler `--delay` verilmezse 20 ms'dir. Sonunda basılı tuş bırakan makro reddedilir.
+
+**Makro kipleri:** `once` bir kez çalar, `hold` basılıyken döner ve bırakınca turu bitirir, `hold-cut` basılıyken döner ve bırakınca hemen durur, `toggle` bir basışta başlar, ikincide durur. Yalnızca ana katmandaki tuşlara atanır. FGG HUB makro alanının yalnızca ilk 256 byte'ını okur; burada yazılmış daha uzun makrolar, orada makro kaydedilince bozulabilir.
+
+Makro ve yön yazmaları klavyeden geri okunarak doğrulandı. Tuşa basınca makronun nasıl çaldığı ve yönlerin görünüşü uygulamanın kaynağına dayanır, elle denenmedi.
 
 **Travel sınırları:** press ve release 0,1–3,4 mm, Rapid Trigger en çok 3,0 mm. Rapid Trigger adımı klavyenin performans moduna bağlıdır, mod 3'te 0,02 mm'dir. Komutta ondalık ayırıcı noktadır.
 
@@ -291,11 +332,12 @@ Sınır dışı değerler hiçbir şey gönderilmeden reddedilir. Fabrika ayarı
 | `14` / `15` | ışık, polling rate ve diğer genel ayarlar, 64 byte |
 | `17` / `18` | ana tuş haritası, tuş başına 3 byte |
 | `19` / `1A` | özel renkler, tuş başına R G B |
+| `1B` / `1C` | makrolar, 2048 byte |
 | `30` / `31` | etkin profil |
 | `38` / `39` | travel: tetikleme, Rapid Trigger, deadzone, tuş başına 12 byte |
 | `3A` / `3B` | gelişmiş tuş kayıtları (SOCD, DKS, MT, TGL, RS, END) |
 
-Bilinen bütün komutlar ve byte düzenleri, ne kadar doğrulandıklarıyla birlikte [PROTOCOL.md](PROTOCOL.md) dosyasında. Makrolar ve ışık yönü henüz yok.
+Bilinen bütün komutlar ve byte düzenleri, ne kadar doğrulandıklarıyla birlikte [PROTOCOL.md](PROTOCOL.md) dosyasında.
 
 ### Geliştirme
 

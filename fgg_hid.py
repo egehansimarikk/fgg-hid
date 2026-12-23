@@ -9,10 +9,12 @@ Bağımlılık: yalnızca sistemdeki libhidapi-hidraw (Debian/Ubuntu: libhidapi-
     ./fgg_hid.py brightness 2 parlaklık, 0-4
     ./fgg_hid.py speed 3      efekt hızı, 0-4 (büyük = hızlı)
     ./fgg_hid.py effect 9     ışık efekti, 0-18 (liste: EFFECTS)
+    ./fgg_hid.py direction ccw efekt yönü, cw | ccw
     ./fgg_hid.py color ff6000 tek renk (RRGGBB) ya da çok renkli için: color rainbow
     ./fgg_hid.py keycolor all=000000 w,a,s,d=00ff00   tuş başına renk (efekt 17'de görünür)
     ./fgg_hid.py travel w --press 0.4 --release 0.2 --rt on --rt-press 0.2 --rt-release 0.2   (mm)
     ./fgg_hid.py socd a d     Snap Tap: son basılan kazanır (--priority last|neutral|first|second, --off)
+    ./fgg_hid.py macro set 1 lctrl+c 100ms lctrl+v    makro yaz; macro bind caps 1 ile tuşa bağla
     ./fgg_hid.py profile 2    profil, 1-3
     ./fgg_hid.py polling 8k   polling rate, 1k|2k|4k|8k
     ./fgg_hid.py restore      yedekleri listele; restore 1 en yenisini geri yükler
@@ -45,11 +47,12 @@ RESULT_OK, RESULT_FAIL = 0x55, 0x0F
 GET_DEVICE_INFO, GET_FUNCTION, GET_DEFAULT_KEYS, GET_KEYS = 0x12, 0x14, 0x16, 0x17
 GET_SN, GET_DEFAULT_FUNCTION, GET_PROFILE, GET_FN_KEYS = 0x22, 0x23, 0x30, 0x33
 GET_TRAVEL, GET_ADVANCED, GET_FIRMWARE, GET_COLORS = 0x38, 0x3A, 0xB0, 0x19
+GET_MACROS, SET_MACROS = 0x1B, 0x1C
 READ_COMMANDS = {GET_DEVICE_INFO, GET_FUNCTION, GET_DEFAULT_KEYS, GET_KEYS, GET_SN, GET_DEFAULT_FUNCTION,
-                 GET_PROFILE, GET_FN_KEYS, GET_TRAVEL, GET_ADVANCED, GET_FIRMWARE, GET_COLORS}
+                 GET_PROFILE, GET_FN_KEYS, GET_TRAVEL, GET_ADVANCED, GET_FIRMWARE, GET_COLORS, GET_MACROS}
 
 SET_FUNCTION, SET_KEYS, SET_PROFILE, SET_TRAVEL, SET_ADVANCED, SET_COLORS = 0x15, 0x18, 0x31, 0x39, 0x3B, 0x1A
-WRITE_COMMANDS = {SET_FUNCTION, SET_KEYS, SET_PROFILE, SET_TRAVEL, SET_ADVANCED, SET_COLORS}
+WRITE_COMMANDS = {SET_FUNCTION, SET_KEYS, SET_PROFILE, SET_TRAVEL, SET_ADVANCED, SET_COLORS, SET_MACROS}
 
 # Yazılabilen alanlar: ad -> (okuma, yazma, parse_device_info'daki boy). Sıra yazma sırasıdır: tuşlar, gösterdikleri kayıtlardan sonra.
 AREAS = {
@@ -57,12 +60,14 @@ AREAS = {
     "travel": (GET_TRAVEL, SET_TRAVEL, "travel_bytes"),
     "colors": (GET_COLORS, SET_COLORS, "keymap_bytes"),
     "advanced": (GET_ADVANCED, SET_ADVANCED, "advanced_bytes"),
+    "macros": (GET_MACROS, SET_MACROS, "macro_bytes"),
     "keys": (GET_KEYS, SET_KEYS, "keymap_bytes"),
     "profile": (GET_PROFILE, SET_PROFILE, None),               # 1 byte
 }
 
-# Fonksiyon alanındaki ışık ofsetleri. Byte 4 (yön) ve 9 (hazır renk numarası) yazılmaz.
-EFFECT, BRIGHTNESS, SPEED, COLOR_MODE, RGB = 1, 2, 3, 5, 6
+# Fonksiyon alanındaki ışık ofsetleri. Byte 9 (hazır renk numarası) yazılmaz.
+EFFECT, BRIGHTNESS, SPEED, DIRECTION, COLOR_MODE, RGB = 1, 2, 3, 4, 5, 6
+DIRECTIONS = {"cw": 0, "ccw": 1}   # uygulamadaki simgeler: saat yönü, saat yönünün tersi
 EFFECTS = ("dalga", "bulut", "neon", "girdap", "çiçek", "uçuş", "yağmur", "akış", "renk karışımı", "nefes", "sabit",
            "dalgacık", "lazer", "tek nokta", "yayılma", "tarama", "geçiş", "özel", "kapalı")
 POLLING_BYTE, POLLING = 45, {"8k": 0, "4k": 1, "2k": 2, "1k": 3}
@@ -70,7 +75,11 @@ PERFORMANCE_BYTE, RT_STEP_MM = 63, {0: 0.001, 1: 0.005, 2: 0.01, 3: 0.02}
 DYNAMIC_LIGHTING_BYTE = 57        # değişince klavye yeniden bağlanır
 CUSTOM_EFFECT = 17
 SOCD, RS, SOCD_PRIORITY = 0x83, 0x84, {"last": 0, "neutral": 1, "first": 2, "second": 3}
-LIGHT_COMMANDS = ("brightness", "speed", "effect", "color")
+MACRO_SLOTS, MACRO_HEADER = 20, 8                              # uygulama da hep 20 yuva yazar
+MACRO, MACRO_COUNTED = 0x50, 0x51                              # tuş haritasında [tür, yuva, kip ya da tekrar sayısı]
+MACRO_MODES = {"once": 0, "hold": 1, "toggle": 2, "hold-cut": 3}
+MACRO_KEY, MACRO_MODIFIER, MACRO_DOWN = 1, 2, 0x80             # olayın son byte'ı: tür, bit 7 = basış
+LIGHT_COMMANDS = ("brightness", "speed", "effect", "direction", "color")
 
 
 class ProtocolError(Exception):
@@ -304,6 +313,99 @@ def advanced_groups(keys, area):
     return groups
 
 
+def parse_macros(area):
+    """Makro alanı -> yuva başına [(sonraki olaya kadar ms, kod, tür | basış biti), ...]. Hiç yazılmamış alan sıfırdır."""
+    if not any(area):
+        return [[] for _ in range(MACRO_SLOTS)]
+    bad = ProtocolError("makro alanı tanınmayan bir biçimde, dokunulmadı")
+    count = u16(area, 4)
+    if area[:2] != b"\xaa\x55" or MACRO_HEADER + count * 2 > len(area):
+        raise bad
+    macros = []
+    for i in range(count):
+        start = u16(area, MACRO_HEADER + i * 2)
+        if start and start + 4 > len(area):
+            raise bad
+        end = start + 4 + u16(area, start) * 4 if start else 0
+        if end > len(area):
+            raise bad
+        macros.append([(u16(area, p), area[p + 2], area[p + 3]) for p in range(start + 4, end, 4)] if start else [])
+    return macros + [[] for _ in range(MACRO_SLOTS - count)]
+
+
+def format_macros(macros, size):
+    """parse_macros'un tersi: başlık, yuva adresleri, sonra her dolu makro için [olay sayısı, 0, olaylar]."""
+    le = lambda n: n.to_bytes(2, "little")
+    table, body = b"", b""
+    for events in macros:
+        table += le(MACRO_HEADER + len(macros) * 2 + len(body) if events else 0)
+        if events:
+            body += le(len(events)) + bytes(2) + b"".join(le(ms) + bytes((code, kind)) for ms, code, kind in events)
+        if MACRO_HEADER + len(macros) * 2 + len(body) > size:
+            raise ProtocolError("makro alanı dolu")
+    return (b"\xaa\x55" + le(size) + le(len(macros)) + bytes(2) + table + body).ljust(size, b"\0")
+
+
+def parse_macro_words(words, delay):
+    """"a", "lctrl+c", "a:down", "a:up" ve "50ms" sözcüklerini olaylara çevirir. Süre, önceki olaydan sonraki beklemedir."""
+    def valid(ms):
+        if not 1 <= ms <= 0xFFFF:
+            raise ProtocolError("makro süresi 1-65535 ms arasında olmalı")
+        return ms
+
+    valid(delay)
+    events, held = [], []
+    for word in words:
+        if m := re.fullmatch(r"([0-9]+)ms", word):
+            if not events:
+                raise ProtocolError(f"{word}: süre bir tuştan sonra gelmeli")
+            events[-1] = (valid(int(m[1])), *events[-1][1:])
+            continue
+        names, _, action = word.lower().partition(":")
+        names = names.split("+")
+        if action not in ("", "down", "up") or ":" in word and not action:
+            raise ProtocolError(f"{word!r}: tuş, tuş+tuş, tuş:down, tuş:up ya da 50ms biçiminde olmalı")
+        for name in names:
+            if name not in KEYS:
+                raise ProtocolError(f"bilinmeyen tuş: {name!r}. Adlar: " + " ".join(KEYS))
+        steps = [(n, True) for n in names if action != "up"] + [(n, False) for n in reversed(names) if action != "down"]
+        for name, down in steps:
+            modifier, usage = KEYS[name]
+            key = (usage, MACRO_KEY) if usage else (modifier, MACRO_MODIFIER)
+            if down == (key in held):
+                raise ProtocolError(f"{word!r}: {name} zaten " + ("basılı" if down else "basılı değil"))
+            held.append(key) if down else held.remove(key)
+            events.append((delay, key[0], key[1] | (MACRO_DOWN if down else 0)))
+    if not events:
+        raise ProtocolError("makro için en az bir tuş verin")
+    if held:
+        raise ProtocolError("makro bitince basılı kalan tuş var, :up ekleyin")
+    return events
+
+
+def key_name(modifier, usage):
+    return next((name for name, value in KEYS.items() if value == (modifier, usage)), None)
+
+
+def macro_words(events):
+    """parse_macro_words'ün okuyabileceği yazım; bu programın yazmadığı olaylar (ör. fare) ham gösterilir."""
+    words = []
+    for ms, code, kind in events:
+        name = {MACRO_KEY: key_name(0, code), MACRO_MODIFIER: key_name(code, 0)}.get(kind & ~MACRO_DOWN)
+        words += [f"{name or f'<{kind & ~MACRO_DOWN}/{code:02x}>'}:{'down' if kind & MACRO_DOWN else 'up'}", f"{ms}ms"]
+    return words
+
+
+def macro_bindings(keys):
+    """Tuş haritasında makroya bağlı yerler: slot -> yuva (0'dan)."""
+    return {i // 3: keys[i + 1] for i in range(0, len(keys), 3) if keys[i] in (MACRO, MACRO_COUNTED)}
+
+
+def binding_text(triplet):
+    how = f"{triplet[2]} kez" if triplet[0] == MACRO_COUNTED else next((n for n, v in MACRO_MODES.items() if v == triplet[2]), triplet[2])
+    return f"M{triplet[1] + 1} ({how})"
+
+
 def travel_patch(slot, info, rt_step, press=None, release=None, rt=None, rt_press=None, rt_release=None):
     """Bir travel slotunun yeni hâli. Verilmeyen alanlar, deadzone'lar ve switch türü aynen kalır."""
     if all(v is None for v in (press, release, rt, rt_press, rt_release)):
@@ -370,7 +472,10 @@ def dump(kb, info):
             line += f"{t['press']:.3f}/{t['release']:.3f} RT={'açık' if t['rt'] else 'kapalı'} {t['rt_press']:.3f}/{t['rt_release']:.3f} ölü={t['bottom_dead']:.3f} sw={t['switch']}"
         if k[0] in ADVANCED:
             line += f"  {ADVANCED[k[0]]}: {advanced_record(adv, k).hex(' ')}"
+        if k[0] in (MACRO, MACRO_COUNTED):
+            line += "  makro: " + binding_text(k)
         print(line)
+    show_macros(kb, info)
 
 
 def changes(old, new):
@@ -406,6 +511,10 @@ def light_patch(info, command, value):
         if value == "rainbow":
             return {COLOR_MODE: 1}
         return {COLOR_MODE: 0} | dict(enumerate(parse_color(value, " ya da rainbow"), RGB))
+    if command == "direction":
+        if value not in DIRECTIONS:
+            raise ProtocolError("direction " + "|".join(DIRECTIONS) + " olmalı")
+        return {DIRECTION: DIRECTIONS[value]}
     top = {"brightness": info["light_level_max"], "speed": info["light_speed_max"], "effect": len(EFFECTS) - 1}[command]
     if not re.fullmatch(r"[0-9]{1,3}", value) or int(value) > top:
         raise ProtocolError(f"{command} 0-{top} arasında bir sayı olmalı")
@@ -536,6 +645,80 @@ def set_socd(kb, info, key_a, key_b, backups, priority="last", off=False):
     ], backups)
 
 
+def macro_slot(number):
+    if not 1 <= number <= MACRO_SLOTS:
+        raise ProtocolError(f"makro 1-{MACRO_SLOTS} arasında olmalı")
+    return number - 1
+
+
+def replace_macro(kb, info, number, events, label, backups):
+    slot, old = macro_slot(number), read_area(kb, info, "macros")
+    macros = parse_macros(old)
+    if macros[slot] != events:
+        macros[slot] = events
+        commit(kb, info, label, [("macros", old, format_macros(macros, len(old)))], backups)
+    else:
+        print(f"\n{label}: zaten ayarlı, yazılmadı")
+
+
+def set_macro(kb, info, number, words, backups, delay=20):
+    replace_macro(kb, info, number, parse_macro_words(words, delay), f"M{number} = {' '.join(words)}", backups)
+
+
+def bound_keys(kb, info):
+    """(ad, üçlü) listesi: ana ve Fn katmanında makroya bağlı tuşlar."""
+    default = kb.read(GET_DEFAULT_KEYS, info["keymap_bytes"])
+    found = []
+    for prefix, cmd in (("", GET_KEYS), ("Fn+", GET_FN_KEYS)):
+        keys = kb.read(cmd, info["keymap_bytes"])
+        for slot in macro_bindings(keys):
+            found.append((prefix + (key_name(*default[slot * 3 + 1:slot * 3 + 3]) or f"slot {slot}"), keys[slot * 3:slot * 3 + 3]))
+    return found
+
+
+def clear_macro(kb, info, number, backups):
+    slot = macro_slot(number)
+    if users := [name for name, t in bound_keys(kb, info) if t[1] == slot]:
+        raise ProtocolError(f"M{number} şu tuşlara bağlı, önce onları ayırın: " + ", ".join(users))
+    replace_macro(kb, info, number, [], f"M{number} silindi", backups)
+
+
+def bind_macro(kb, info, key, number, backups, mode="once", count=None):
+    """Ana katmandaki tuşa makro atar; sayı verilirse o kadar kez çalar, yoksa kipe göre durur."""
+    default, old = (kb.read(c, info["keymap_bytes"]) for c in (GET_DEFAULT_KEYS, GET_KEYS))
+    start, slot = find_slot(default, key) * 3, macro_slot(number)
+    if old[start] not in (MACRO, MACRO_COUNTED) and old[start:start + 3] != default[start:start + 3]:
+        raise ProtocolError(f"{key} zaten başka bir işleve atanmış, önce onu kaldırın")
+    if count is not None and not 1 <= count <= 255:
+        raise ProtocolError("tekrar sayısı 1-255 arasında olmalı")
+    if not parse_macros(read_area(kb, info, "macros"))[slot]:
+        raise ProtocolError(f"M{number} boş, önce: macro set {number} …")
+    triplet = bytes((MACRO, slot, MACRO_MODES[mode]) if count is None else (MACRO_COUNTED, slot, count))
+    commit(kb, info, f"{key} -> {binding_text(triplet)}", [("keys", old, old[:start] + triplet + old[start + 3:])], backups)
+
+
+def unbind_macro(kb, info, key, backups):
+    default, old = (kb.read(c, info["keymap_bytes"]) for c in (GET_DEFAULT_KEYS, GET_KEYS))
+    start = find_slot(default, key) * 3
+    if old[start] not in (MACRO, MACRO_COUNTED):
+        raise ProtocolError(f"{key} bir makroya bağlı değil")
+    commit(kb, info, f"{key} varsayılana döndü", [("keys", old, old[:start] + default[start:start + 3] + old[start + 3:])], backups)
+
+
+def show_macros(kb, info):
+    macros, bound = parse_macros(read_area(kb, info, "macros")), bound_keys(kb, info)
+    show("makrolar", [(f"M{i}", " ".join(macro_words(m))) for i, m in enumerate(macros, 1) if m] or [("yok", "")])
+    if bound:
+        show("makroya bağlı tuşlar", [(name, binding_text(t)) for name, t in bound])
+
+
+def empty_bindings(keys, macros):
+    """Boş bir makroyu gösteren slotlar."""
+    bindings = macro_bindings(keys)
+    filled = parse_macros(macros) if bindings else []
+    return {slot for slot, m in bindings.items() if m >= len(filled) or not filled[m]}
+
+
 def key_slots(default_keys):
     """Gerçek tuşların slotları; 10 00 00 ve 00 00 00 boş yerlerdir."""
     return [i for i in range(len(default_keys) // 3) if any(default_keys[i * 3 + 1:i * 3 + 3])]
@@ -631,6 +814,12 @@ def restore(kb, info, which, backups):
     if "keys" in after or "advanced" in after:
         keys, area = (after.get(n) or read_area(kb, info, n) for n in ("keys", "advanced"))
         advanced_groups(keys, area)
+    if "keys" in after or "macros" in after:
+        now = {n: read_area(kb, info, n) for n in ("keys", "macros")}
+        fn = kb.read(GET_FN_KEYS, info["keymap_bytes"])
+        broken = lambda areas: empty_bindings(areas["keys"] + fn, areas["macros"])
+        if broken(now | after) - broken(now):
+            raise ProtocolError("bu yedek bir tuşu boş bir makroya bağlı bırakır; önce tuşu ayırın (macro unbind) ya da makroyu yükleyin")
     commit(kb, info, f"yedek {backup.id} ({'+'.join(sorted(backup.files))})", steps, backups)
 
 
@@ -660,7 +849,7 @@ def parse_args():
     add("info", "cihaz bilgisi (varsayılan)")
     add("dump", "bütün okunabilir alanlar")
     add("watch", "fonksiyon alanındaki değişiklikleri izle")
-    for name, text in zip(LIGHT_COMMANDS, ("parlaklık 0-4", "efekt hızı 0-4", "ışık efekti 0-18", "RRGGBB ya da rainbow")):
+    for name, text in zip(LIGHT_COMMANDS, ("parlaklık 0-4", "efekt hızı 0-4", "ışık efekti 0-18", "efekt yönü cw|ccw", "RRGGBB ya da rainbow")):
         add(name, text).add_argument("value")
     add("profile", "profil 1-3").add_argument("value")
     add("polling", "polling rate").add_argument("value", choices=list(reversed(POLLING)))
@@ -678,6 +867,23 @@ def parse_args():
     p.add_argument("key_b")
     p.add_argument("--priority", choices=SOCD_PRIORITY, default="last", help="last: son basılan (Snap Tap), neutral: ikisi de iptal, first/second: hep o tuş")
     p.add_argument("--off", action="store_true", help="çifti kaldır")
+    p = add("macro", "makroları listele, yaz, sil; bir tuşa bağla")
+    macro = p.add_subparsers(dest="action", metavar="işlem")
+    sub_add = lambda name, text: macro.add_parser(name, help=text, description=text, parents=[common])
+    sub_add("list", "makroları ve bağlı tuşları göster (varsayılan)")
+    m = sub_add("set", "makroyu yaz, ör. macro set 1 lctrl+c 100ms lctrl+v")
+    m.add_argument("number", type=int, metavar="NO", help=f"1-{MACRO_SLOTS}")
+    m.add_argument("words", nargs="+", metavar="ADIM", help="a | lctrl+c | a:down | a:up | 50ms (önceki olaydan sonra bekle)")
+    m.add_argument("--delay", type=int, default=20, metavar="MS", help="süre verilmeyen olaylardan sonraki bekleme, varsayılan 20")
+    sub_add("clear", "makroyu sil").add_argument("number", type=int, metavar="NO")
+    m = sub_add("bind", "ana katmandaki tuşa makro ata")
+    m.add_argument("key")
+    m.add_argument("number", type=int, metavar="NO")
+    how = m.add_mutually_exclusive_group()
+    how.add_argument("--mode", choices=MACRO_MODES, default="once", help="once: bir kez; hold: basılıyken döner, bırakınca turu bitirir; "
+                     "toggle: bir basış başlatır, ikincisi durdurur; hold-cut: basılıyken döner, bırakınca hemen durur")
+    how.add_argument("--count", type=int, metavar="N", help="her basışta N kez çal, 1-255")
+    sub_add("unbind", "tuşu varsayılanına döndür").add_argument("key")
     return ap.parse_args()
 
 
@@ -696,6 +902,17 @@ def run(kb, info, a):
     elif a.command == "travel":
         set_travel(kb, info, a.key, backups, press=a.press, release=a.release, rt=None if a.rt is None else a.rt == "on",
                    rt_press=a.rt_press, rt_release=a.rt_release)
+    elif a.command == "macro":
+        if a.action == "set":
+            set_macro(kb, info, a.number, a.words, backups, a.delay)
+        elif a.action == "clear":
+            clear_macro(kb, info, a.number, backups)
+        elif a.action == "bind":
+            bind_macro(kb, info, a.key, a.number, backups, a.mode, a.count)
+        elif a.action == "unbind":
+            unbind_macro(kb, info, a.key, backups)
+        else:
+            show_macros(kb, info)
     elif a.command == "socd":
         set_socd(kb, info, a.key_a, a.key_b, backups, a.priority, a.off)
     else:

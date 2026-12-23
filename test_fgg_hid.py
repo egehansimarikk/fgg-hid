@@ -7,7 +7,7 @@ import fgg_hid as f
 
 FUNCTION = bytes.fromhex("0004030200" "01ff000000") + bytes(range(10, 58)) + bytes([5, 0, 0, 1, 1, 3])
 INFO = {"product_id": f.PID, "function_bytes": 64, "keymap_bytes": 384, "travel_bytes": 1536, "travel_slot_bytes": 12,
-        "advanced_bytes": 1024, "light_level_max": 4, "light_speed_max": 4, "step_mm": 0.001,
+        "advanced_bytes": 1024, "macro_bytes": 2048, "light_level_max": 4, "light_speed_max": 4, "step_mm": 0.001,
         "actuation_range_mm": (0.1, 3.4), "rt_range_mm": (0.001, 3.0)}
 EQUAL, CAPS, A, S, D, BLANK, SHIFT, COMMA, FN = 12, 28, 29, 30, 31, 40, 42, 51, 69
 # press 1.6, release 1.2, RT kapalı 1.0/1.0, alt deadzone 0.1, switch 1, üst deadzone 0.1
@@ -24,11 +24,12 @@ def keymap():
 
 class FakeKeyboard(f.Keyboard):
     """Çerçeveleri hidapi yerine bellekteki alanlara uygular."""
-    AREAS = {0x15: 0x14, 0x18: 0x17, 0x31: 0x30, 0x39: 0x38, 0x3B: 0x3A, 0x1A: 0x19}   # yazma -> okuma komutu
+    AREAS = {0x15: 0x14, 0x18: 0x17, 0x31: 0x30, 0x39: 0x38, 0x3B: 0x3A, 0x1A: 0x19, 0x1C: 0x1B}   # yazma -> okuma komutu
 
     def __init__(self, corrupt=None, fail_on=None):
         self.areas = {0x14: bytearray(FUNCTION), 0x16: keymap(), 0x17: keymap(), 0x30: bytearray(64),
-                      0x38: bytearray(SLOT * 128), 0x3A: bytearray(1024), 0x19: bytearray(b"\x01\x02\x03" * 128)}
+                      0x38: bytearray(SLOT * 128), 0x3A: bytearray(1024), 0x19: bytearray(b"\x01\x02\x03" * 128),
+                      0x1B: bytearray(2048), 0x33: bytearray(384)}
         self.frames, self.corrupt, self.fail_on = [], corrupt, fail_on     # hatalar yalnız bir kez olur
 
     def _transact(self, frame, timeout):
@@ -84,6 +85,12 @@ class SetLight(WriteCase):
         self.assertEqual(self.changed("speed", 4), [(3, 2, 0)])
         self.assertEqual(self.changed("speed", 0), [(3, 2, 4)])
 
+    def test_direction_changes_only_byte_4(self):
+        self.assertEqual(self.changed("direction", "ccw"), [(4, 0, 1)])
+        self.set(self.kb, "ccw", command="direction")
+        self.set(self.kb, "cw", command="direction")
+        self.assertEqual(self.kb.areas[0x14], FUNCTION)
+
     def test_color_sets_rgb_and_single_color_mode(self):
         self.assertEqual(self.changed("color", "#1060A0"), [(5, 1, 0), (6, 0xFF, 0x10), (7, 0, 0x60), (8, 0, 0xA0)])
 
@@ -95,6 +102,7 @@ class SetLight(WriteCase):
 
     def test_bad_value_is_refused_before_writing(self):
         for command, value in (("brightness", "-1"), ("brightness", "5"), ("speed", "5"), ("effect", "19"), ("effect", "abc"),
+                               ("direction", "2"), ("direction", "left"), ("direction", ""),
                                ("color", "fff"), ("color", "gg0000"), ("color", "+10000"), ("color", "ff 00 0")):
             with self.subTest(command=command, value=value):
                 self.assertRefused(f.set_light, command, value)
@@ -137,7 +145,7 @@ class Commit(WriteCase):
         self.assertEqual(kb.areas[0x14], FUNCTION)
 
     def test_write_refuses_commands_outside_the_list(self):
-        for cmd in (0x20, 0xB1, 0xB7, 0x1C, 0x34, 0x37):
+        for cmd in (0x20, 0xB1, 0xB7, 0x1B, 0x34, 0x37):
             with self.assertRaises(ValueError):
                 self.kb.write(cmd, FUNCTION)
         self.assertEqual(self.kb.frames, [])
@@ -290,6 +298,135 @@ class KeyColor(WriteCase):
         for bad in ("caps", "caps=", "caps=fff", "caps=rainbow", "=ff0000", "yok=ff0000", "f12=ff0000", "a,,d=ff0000"):
             with self.subTest(bad):
                 self.assertRefused(f.set_key_colors, ["a=ff0000", bad])
+
+
+# Uygulamanın formatHongRect fonksiyonunun Node'da ürettiği alan: M1 = Ctrl+C, M3 = A (300 ms basılı) ve sol fare tuşu
+APP_MACROS = bytes.fromhex("aa550008 14000000 30000000 44000000" + "00000000" * 8 +
+                           "04000000 14000182 14000681 14000601 14000102"
+                           "04000000 2c010481 01000401 05000183 05000103").ljust(2048, b"\0")
+
+
+class Macro(WriteCase):
+    def macro(self, number, *words, **kwargs):
+        f.set_macro(self.kb, INFO, number, words, self.backups, **kwargs)
+
+    def bind(self, key, number, **kwargs):
+        f.bind_macro(self.kb, INFO, key, number, self.backups, **kwargs)
+
+    def events(self, *words, delay=20):
+        return f.parse_macro_words(words, delay)
+
+    def triplet(self, slot):
+        return self.kb.areas[0x17][slot * 3:slot * 3 + 3].hex()
+
+    def test_app_encoding_round_trips(self):
+        macros = f.parse_macros(APP_MACROS)
+        self.assertEqual([i + 1 for i, m in enumerate(macros) if m], [1, 3])
+        self.assertEqual(len(macros), 20)
+        self.assertEqual(f.format_macros(macros, 2048), APP_MACROS)
+
+    def test_combo_is_encoded_like_the_app(self):
+        self.macro(1, "lctrl+c")
+        area = self.kb.areas[0x1B]
+        self.assertEqual((area[:48], area[48:68]), (APP_MACROS[:10] + bytes(38), APP_MACROS[48:68]))
+        self.assertEqual([(x[0], f.u16(x, 1)) for x in self.kb.frames], [(0x1C, i * 56) for i in range(37)])
+
+    def test_delay_applies_after_the_previous_event(self):
+        self.assertEqual(self.events("a:down", "300ms", "a:up", "b", delay=5),
+                         [(300, 4, 0x81), (5, 4, 1), (5, 5, 0x81), (5, 5, 1)])
+
+    def test_bad_macros_are_refused_before_writing(self):
+        for words in ([], ["yok"], ["50ms"], ["50ms", "a"], ["a:down"], ["a:up"], ["a:down", "a", "a:up"], ["a", "0ms"],
+                      ["a", "65536ms"], ["a+a"], ["a+"], ["a:sideways"], ["fn"], ["a"] * 260):
+            with self.subTest(words[:3]):
+                self.assertRefused(f.set_macro, 1, words)
+        for number in (0, 21, -1):
+            self.assertRefused(f.set_macro, number, ["a"])
+        for delay in (0, 65536):
+            self.assertRefused(f.set_macro, 1, ["a"], delay=delay)
+
+    def test_other_macros_survive_a_change(self):
+        self.kb.areas[0x1B][:] = APP_MACROS
+        self.macro(2, "b")
+        before, after = f.parse_macros(APP_MACROS), f.parse_macros(self.kb.areas[0x1B])
+        self.assertEqual(after[1], self.events("b"))
+        self.assertEqual((after[0], after[2:]), (before[0], before[2:]))
+
+    def test_unknown_area_format_is_not_touched(self):
+        for damage in (b"\x01", b"\xaa\x55\x00\x08\x14\0\0\0\xff\xff", b"\xaa\x55\x00\x08\xff\xff"):
+            self.kb.areas[0x1B][:] = damage.ljust(2048, b"\0")
+            self.assertRefused(f.set_macro, 1, ["a"])
+
+    def test_bind_modes_and_counts(self):
+        self.macro(3, "a")
+        before = self.kb.snapshot()
+        for kwargs, want in (({}, "500200"), ({"mode": "hold"}, "500201"), ({"mode": "toggle"}, "500202"),
+                             ({"mode": "hold-cut"}, "500203"), ({"count": 5}, "510205"), ({"count": 255}, "5102ff")):
+            self.bind("caps", 3, **kwargs)
+            self.assertEqual(self.triplet(CAPS), want)
+        after = self.kb.snapshot()
+        self.assertEqual({k for k in before if before[k] != after[k]}, {0x17})
+        self.assertEqual({i // 3 for i, _, _ in f.changes(before[0x17], after[0x17])}, {CAPS})
+
+    def test_unbind_restores_the_default_key(self):
+        self.macro(1, "a")
+        before = self.kb.snapshot()
+        self.bind("caps", 1)
+        f.unbind_macro(self.kb, INFO, "caps", self.backups)
+        self.assertEqual(self.kb.snapshot(), before)
+
+    def test_bad_bindings_are_refused_before_writing(self):
+        self.assertRefused(f.bind_macro, "caps", 1)                       # makro boş
+        self.assertRefused(f.unbind_macro, "caps")                        # makro bağlı değil
+        self.macro(1, "a")
+        f.set_socd(self.kb, INFO, "a", "d", self.backups)
+        self.kb.areas[0x17][S * 3:S * 3 + 3] = bytes.fromhex("100005")    # S başka tuşa atanmış
+        self.kb.frames.clear()
+        for key in ("a", "s", "fn", "yok"):
+            self.assertRefused(f.bind_macro, key, 1)
+        for kwargs in ({"count": 0}, {"count": 256}):
+            self.assertRefused(f.bind_macro, "caps", 1, **kwargs)
+        for number in (0, 2, 21):
+            self.assertRefused(f.bind_macro, "caps", number)
+
+    def test_clear_empties_only_that_macro(self):
+        self.kb.areas[0x1B][:] = APP_MACROS
+        f.clear_macro(self.kb, INFO, 1, self.backups)
+        after = f.parse_macros(self.kb.areas[0x1B])
+        self.assertEqual((after[0], after[2]), ([], f.parse_macros(APP_MACROS)[2]))
+
+    def test_clear_refuses_a_macro_that_is_still_bound(self):
+        self.macro(1, "a")
+        self.bind("caps", 1)
+        self.kb.frames.clear()
+        self.assertIn("caps", self.assertRefused(f.clear_macro, 1))
+        f.unbind_macro(self.kb, INFO, "caps", self.backups)
+        self.kb.areas[0x33][D * 3:D * 3 + 3] = bytes.fromhex("510001")    # Fn katmanı
+        self.kb.frames.clear()
+        self.assertIn("Fn+d", self.assertRefused(f.clear_macro, 1))
+
+    def test_corrupted_write_is_rolled_back(self):
+        kb = FakeKeyboard(corrupt=(0x1C, 60))
+        with self.assertRaisesRegex(f.ProtocolError, "eski hâline döndürüldü"):
+            f.set_macro(kb, INFO, 1, ["a"], self.backups)
+        self.assertEqual(kb.areas[0x1B], bytes(2048))
+
+    def test_restore_undoes_binding_and_macro_in_order(self):
+        before = self.kb.snapshot()
+        self.macro(1, "a")
+        macro_backup = f.list_backups(self.backups)[0].id
+        self.bind("caps", 1)
+        key_backup = f.list_backups(self.backups)[0].id
+        self.kb.frames.clear()
+        self.assertRefused(f.restore, macro_backup)                       # caps hâlâ M1'e bağlı
+        f.restore(self.kb, INFO, key_backup, self.backups)
+        f.restore(self.kb, INFO, macro_backup, self.backups)
+        self.assertEqual(self.kb.snapshot(), before)
+
+    def test_words_shown_for_a_macro_can_be_typed_back(self):
+        for words in (["lctrl+c"], ["a:down", "300ms", "a:up", "b"], ["rshift", "=", "f12"]):
+            events = self.events(*words)
+            self.assertEqual(self.events(*f.macro_words(events)), events)
 
 
 class Restore(WriteCase):
