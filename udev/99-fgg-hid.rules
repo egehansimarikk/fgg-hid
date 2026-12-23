@@ -1,0 +1,3 @@
+# MAD 60 V2 (28e9:3256): oturumdaki kullanıcıya root olmadan erişim / rootless access for the logged-in user.
+# uaccess etiketi 73-seat-late.rules içinde işlenir; bu dosya ondan sonra geldiği için erişim burada verilir.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="28e9", ATTRS{idProduct}=="3256", MODE="0660", TAG+="uaccess", RUN{builtin}+="uaccess"

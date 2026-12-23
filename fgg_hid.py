@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+"""FGG HUB V2 klavye protokolü - örnek istemci (Linux, hidapi).
+
+Bağımlılık: yalnızca sistemdeki libhidapi-hidraw (Debian/Ubuntu: libhidapi-hidraw0).
+
+    ./fgg_hid.py              cihaz bilgisini oku (getDeviceMessage, 0x12)
+    ./fgg_hid.py dump         tuş haritası, travel, gelişmiş tuş ve fonksiyon alanlarını da oku
+    ./fgg_hid.py watch        fonksiyon alanını izle, değişen byte'ları yaz (Ctrl+C ile çık)
+    ./fgg_hid.py brightness 2 parlaklık, 0-4
+    ./fgg_hid.py speed 3      efekt hızı, 0-4 (büyük = hızlı)
+    ./fgg_hid.py effect 9     ışık efekti, 0-18 (liste: EFFECTS)
+    ./fgg_hid.py color ff6000 tek renk (RRGGBB) ya da çok renkli için: color rainbow
+    ./fgg_hid.py travel w --press 0.4 --release 0.2 --rt on --rt-press 0.2 --rt-release 0.2   (mm)
+    ./fgg_hid.py socd a d     Snap Tap: son basılan kazanır (--priority last|neutral|first|second, --off)
+    ./fgg_hid.py profile 2    profil, 1-3
+    ./fgg_hid.py polling 8k   polling rate, 1k|2k|4k|8k
+    ./fgg_hid.py -v           giden/gelen paketleri göster
+    ./fgg_hid.py --selftest   donanımsız kodlayıcı testi
+
+read() yalnızca READ_COMMANDS, write() yalnızca WRITE_COMMANDS içindekileri kabul eder. Fabrika ayarı (0x20)
+ve firmware (0xB1-0xB7) komutları bilerek yoktur.
+"""
+import argparse
+import ctypes
+import ctypes.util
+import os
+import pathlib
+import re
+import sys
+import time
+
+VID = 0x28E9
+PID = 0x3256                      # 12886, MAD 60 V2 (kaynaktaki proje adı: MK653)
+USAGE_PAGE, USAGE = 0xFF87, 0x20  # komut arayüzü
+REPORT_ID = 0x06
+REPORT_SIZE = 64                  # report ID + 63 byte
+HEADER_SIZE = 7                   # cmd, addrL, addrH, len, sumL, sumH, result
+CHUNK = REPORT_SIZE - 1 - HEADER_SIZE  # 56
+
+RESULT_OK, RESULT_FAIL = 0x55, 0x0F
+
+GET_DEVICE_INFO, GET_FUNCTION, GET_DEFAULT_KEYS, GET_KEYS = 0x12, 0x14, 0x16, 0x17
+GET_SN, GET_DEFAULT_FUNCTION, GET_PROFILE, GET_FN_KEYS = 0x22, 0x23, 0x30, 0x33
+GET_TRAVEL, GET_ADVANCED, GET_FIRMWARE = 0x38, 0x3A, 0xB0
+READ_COMMANDS = {GET_DEVICE_INFO, GET_FUNCTION, GET_DEFAULT_KEYS, GET_KEYS, GET_SN, GET_DEFAULT_FUNCTION,
+                 GET_PROFILE, GET_FN_KEYS, GET_TRAVEL, GET_ADVANCED, GET_FIRMWARE}
+
+SET_FUNCTION, SET_KEYS, SET_PROFILE, SET_TRAVEL, SET_ADVANCED = 0x15, 0x18, 0x31, 0x39, 0x3B
+WRITE_COMMANDS = {SET_FUNCTION, SET_KEYS, SET_PROFILE, SET_TRAVEL, SET_ADVANCED}
+
+# Fonksiyon alanındaki ışık ofsetleri. Byte 4 (yön) ve 9 (hazır renk numarası) yazılmaz.
+EFFECT, BRIGHTNESS, SPEED, COLOR_MODE, RGB = 1, 2, 3, 5, 6
+EFFECTS = ("dalga", "bulut", "neon", "girdap", "çiçek", "uçuş", "yağmur", "akış", "renk karışımı", "nefes", "sabit",
+           "dalgacık", "lazer", "tek nokta", "yayılma", "tarama", "geçiş", "özel", "kapalı")
+POLLING_BYTE, POLLING = 45, {"8k": 0, "4k": 1, "2k": 2, "1k": 3}
+PERFORMANCE_BYTE, RT_STEP_MM = 63, {0: 0.001, 1: 0.005, 2: 0.01, 3: 0.02}
+SOCD, SOCD_PRIORITY = 0x83, {"last": 0, "neutral": 1, "first": 2, "second": 3}
+LIGHT_COMMANDS = ("brightness", "speed", "effect", "color")
+
+
+class ProtocolError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- çerçeve
+
+def u16(data, i):
+    return data[i] | data[i + 1] << 8
+
+
+def checksum(frame):
+    """Kaynakta "CRC16" denir ama CRC değildir: byte toplamının alt 16 biti."""
+    return sum(frame) & 0xFFFF
+
+
+def build_packet(cmd, data=b"", addr=0, length=None):
+    """Report ID'siz çerçeve (JS buildPacket). Okurken data boş, length istenen byte sayısıdır."""
+    frame = bytearray([cmd, addr & 0xFF, addr >> 8 & 0xFF, len(data) if length is None else length, 0, 0, 0])
+    frame += data
+    s = checksum(frame)           # toplam alanı ve result bu sırada 0
+    frame[4], frame[5] = s & 0xFF, s >> 8
+    return bytes(frame)
+
+
+def to_report(frame):
+    if len(frame) > REPORT_SIZE - 1:
+        raise ValueError("çerçeve 63 byte'ı aşıyor")
+    return bytes([REPORT_ID]) + frame.ljust(REPORT_SIZE - 1, b"\0")
+
+
+# ---------------------------------------------------------------- hidapi
+
+class _Info(ctypes.Structure):
+    pass
+
+
+_Info._fields_ = [
+    ("path", ctypes.c_char_p), ("vendor_id", ctypes.c_ushort), ("product_id", ctypes.c_ushort),
+    ("serial_number", ctypes.c_wchar_p), ("release_number", ctypes.c_ushort),
+    ("manufacturer_string", ctypes.c_wchar_p), ("product_string", ctypes.c_wchar_p),
+    ("usage_page", ctypes.c_ushort), ("usage", ctypes.c_ushort),
+    ("interface_number", ctypes.c_int), ("next", ctypes.POINTER(_Info)),
+]
+
+
+def _load_hidapi():
+    for name in ("libhidapi-hidraw.so.0", ctypes.util.find_library("hidapi-hidraw")):
+        try:
+            lib = ctypes.CDLL(name) if name else None
+        except OSError:
+            lib = None
+        if lib:
+            break
+    else:
+        sys.exit("libhidapi-hidraw bulunamadı (Debian/Ubuntu: apt install libhidapi-hidraw0)")
+    lib.hid_enumerate.restype = ctypes.POINTER(_Info)
+    lib.hid_enumerate.argtypes = [ctypes.c_ushort, ctypes.c_ushort]
+    lib.hid_free_enumeration.argtypes = [ctypes.POINTER(_Info)]
+    lib.hid_open_path.restype = ctypes.c_void_p
+    lib.hid_open_path.argtypes = [ctypes.c_char_p]
+    lib.hid_close.argtypes = [ctypes.c_void_p]
+    lib.hid_write.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+    lib.hid_read_timeout.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int]
+    lib.hid_error.restype = ctypes.c_wchar_p
+    lib.hid_error.argtypes = [ctypes.c_void_p]
+    return lib
+
+
+class Keyboard:
+    def __init__(self, vid=VID, pid=PID, verbose=False):
+        self.lib, self.verbose, self.dev = _load_hidapi(), verbose, None
+        self.path, self.name = self._find(vid, pid)
+        self.dev = self.lib.hid_open_path(self.path)
+        if not self.dev:
+            raise ProtocolError(f"{self.path.decode()} açılamadı: {self.lib.hid_error(None)} (udev kuralı gerekli olabilir)")
+
+    def _find(self, vid, pid):
+        head = self.lib.hid_enumerate(vid, pid)
+        try:
+            node = head
+            while node:
+                d = node.contents
+                if (d.usage_page, d.usage) == (USAGE_PAGE, USAGE):
+                    return bytes(d.path), d.product_string
+                node = d.next
+        finally:
+            self.lib.hid_free_enumeration(head)
+        raise ProtocolError(f"{vid:04x}:{pid:04x} için {USAGE_PAGE:04x}/{USAGE:02x} arayüzü bulunamadı")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        # Kaynak uygulama da kapanışta endConnect (0x11) göndermez, sadece HID tutamacını kapatır.
+        if self.dev:
+            self.lib.hid_close(self.dev)
+            self.dev = None
+
+    def _transact(self, frame, timeout):
+        report = to_report(frame)
+        if self.verbose:
+            print("->", report.hex(" "), file=sys.stderr)
+        if self.lib.hid_write(self.dev, report, len(report)) < 0:
+            raise ProtocolError(f"yazma hatası: {self.lib.hid_error(self.dev)}")
+        buf = ctypes.create_string_buffer(REPORT_SIZE)
+        deadline = time.monotonic() + timeout
+        while (left := deadline - time.monotonic()) > 0:
+            n = self.lib.hid_read_timeout(self.dev, buf, REPORT_SIZE, max(1, int(left * 1000)))
+            if n < 0:
+                raise ProtocolError(f"okuma hatası: {self.lib.hid_error(self.dev)}")
+            r = buf.raw[:n]
+            # Aynı hidraw düğümünden NKRO/medya/fare raporları (2-5) da gelir; onları atla.
+            if n > HEADER_SIZE and r[0] == REPORT_ID and r[1:4] == frame[:3]:
+                if self.verbose:
+                    print("<-", r.hex(" "), file=sys.stderr)
+                if r[7] != RESULT_OK:
+                    raise ProtocolError(f"komut 0x{frame[0]:02x} reddedildi, result=0x{r[7]:02x}")
+                return r[8:]
+        raise ProtocolError(f"komut 0x{frame[0]:02x} zaman aşımına uğradı")
+
+    def read(self, cmd, total, timeout=5.0):
+        """total byte'ı 56'lık parçalarla okur; addr = byte ofseti."""
+        if cmd not in READ_COMMANDS:
+            raise ValueError(f"0x{cmd:02x} salt okunur komut listesinde değil")
+        out = bytearray()
+        while len(out) < total:
+            n = min(CHUNK, total - len(out))
+            out += self._transact(build_packet(cmd, addr=len(out), length=n), timeout)[:n]
+        return bytes(out)
+
+    def write(self, cmd, data, timeout=5.0):
+        """Alanı bütün olarak, uygulamanın yaptığı gibi 56'lık parçalarla yazar."""
+        if cmd not in WRITE_COMMANDS:
+            raise ValueError(f"0x{cmd:02x} izin verilen yazma komutlarında değil")
+        for addr in range(0, len(data), CHUNK):
+            self._transact(build_packet(cmd, data[addr:addr + CHUNK], addr), timeout)
+
+
+# ---------------------------------------------------------------- çözümleyiciler
+
+def parse_device_info(d):
+    step = (d[16] & 0x7F) * (0.001 if d[16] & 0x80 else 0.01)
+    slot = 10 if d[44] in (0, 10) else d[44]
+    mm = lambda i: round(u16(d, i) * step, 4)
+    return {
+        "product_id": u16(d, 2),
+        "firmware": f"{d[11]:x}.{d[10]:02x}",
+        "device_type": d[9],
+        "key_count": d[6],
+        "keymap_bytes": d[4] * 3,
+        "macro_bytes": d[5] * 256,
+        "travel_bytes": d[7] * slot,
+        "travel_slot_bytes": slot,
+        "advanced_bytes": d[8] * 64,
+        "function_bytes": 64 if d[47] in (0, 64) else d[47],
+        "light_level_max": d[12] or 4,
+        "light_speed_max": d[13] or 4,
+        "step_mm": round(step, 4),
+        "max_travel_mm": mm(17),
+        "actuation_range_mm": (mm(21), mm(19)),
+        "rt_range_mm": (mm(25), mm(23)),
+        "bottom_deadzone_max_mm": mm(27),
+        "default_press_mm": mm(29),
+        "default_release_mm": mm(31),
+        "default_rt_enabled": bool(d[33]),
+        "default_rt_press_mm": mm(37),
+        "default_rt_release_mm": mm(39),
+        "default_bottom_deadzone_mm": mm(41),
+        "default_top_deadzone_mm": mm(45),
+        "default_switch_type": d[43],
+    }
+
+
+def parse_travel_slot(s, step):
+    rt, dead = u16(s, 4), u16(s, 8)
+    out = {"press": u16(s, 0) * step, "release": u16(s, 2) * step, "rt": bool(rt & 0x4000),
+           "rt_press": (rt & 0x1FFF) * step, "rt_release": (u16(s, 6) & 0x1FFF) * step,
+           "bottom_dead": (dead & 0x0FFF) * step, "switch": dead >> 12}
+    if len(s) > 10:
+        out["top_dead"] = u16(s, 10) * step
+    return {k: round(v, 4) if isinstance(v, float) else v for k, v in out.items()}
+
+
+# Ad -> (modifier maskesi, HID usage)
+KEYS = {c: (0, 0x04 + i) for i, c in enumerate("abcdefghijklmnopqrstuvwxyz")}
+KEYS |= {c: (0, 0x1E + i) for i, c in enumerate("1234567890")}
+KEYS |= {n: (0, 0x28 + i) for i, n in enumerate(("enter", "esc", "backspace", "tab", "space", "-", "=", "[", "]", "\\"))}
+KEYS |= {n: (0, 0x33 + i) for i, n in enumerate((";", "'", "`", ",", ".", "/", "caps"))}
+KEYS |= {f"f{i + 1}": (0, 0x3A + i) for i in range(12)}
+KEYS |= {n: (1 << i, 0) for i, n in enumerate(("lctrl", "lshift", "lalt", "lwin", "rctrl", "rshift", "ralt", "rwin"))}
+KEYS |= {"menu": (0, 0x65), "capslock": KEYS["caps"]}
+
+
+def find_slot(default_keys, name):
+    """Tuşun slot numarası: varsayılan ana katmandaki (0x16) sırası."""
+    if name.lower() not in KEYS:
+        raise ProtocolError(f"bilinmeyen tuş: {name!r}. Adlar: " + " ".join(KEYS))
+    want = bytes((0x10, *KEYS[name.lower()]))
+    for slot in range(len(default_keys) // 3):
+        if default_keys[slot * 3:slot * 3 + 3] == want:
+            return slot
+    raise ProtocolError(f"{name} bu klavyenin ana katmanında yok")
+
+
+ADVANCED = {0x80: "DKS", 0x81: "MT", 0x82: "TGL", 0x83: "SOCD", 0x84: "RS", 0x85: "END"}
+
+
+def advanced_record(area, triplet):
+    """Tuş haritasındaki [tip, ofsL, ofsH] üçlüsünün gösterdiği kayıt."""
+    start = u16(triplet, 1)
+    length = area[start + 1] & (0x0F if triplet[0] == SOCD else 0xFF)  # SOCD: üst nibble = öncelik
+    return area[start:start + 2 + length]
+
+
+def travel_patch(slot, info, rt_step, press=None, release=None, rt=None, rt_press=None, rt_release=None):
+    """Bir travel slotunun yeni hâli. Verilmeyen alanlar, deadzone'lar ve switch türü aynen kalır."""
+    if all(v is None for v in (press, release, rt, rt_press, rt_release)):
+        raise ProtocolError("değiştirilecek bir travel değeri verin")
+    out, step = bytearray(slot), info["step_mm"]
+
+    def put(offset, mask, mm, limits, grid, name):
+        if mm is None:
+            return
+        if not limits[0] <= mm <= limits[1]:                    # nan de burada elenir
+            raise ProtocolError(f"{name} {limits[0]}-{limits[1]} mm arasında olmalı")
+        if abs(mm / grid - round(mm / grid)) > 1e-6:
+            raise ProtocolError(f"{name} {grid} mm'nin katı olmalı")
+        out[offset:offset + 2] = (u16(out, offset) & ~mask | round(mm / step)).to_bytes(2, "little")
+
+    rt_limits = (max(info["rt_range_mm"][0], rt_step), info["rt_range_mm"][1])
+    put(0, 0xFFFF, press, info["actuation_range_mm"], step, "press")
+    put(2, 0xFFFF, release, info["actuation_range_mm"], step, "release")
+    put(4, 0x1FFF, rt_press, rt_limits, rt_step, "rt-press")
+    put(6, 0x1FFF, rt_release, rt_limits, rt_step, "rt-release")
+    if rt is not None:
+        out[5] = out[5] & ~0x40 | (0x40 if rt else 0)
+    if press is not None or release is not None:
+        t = parse_travel_slot(out, step)
+        if t["release"] > t["press"]:
+            raise ProtocolError(f"release ({t['release']} mm) press'ten ({t['press']} mm) büyük olamaz, ikisini birlikte verin")
+        if round(t["press"] + t["bottom_dead"], 4) > info["actuation_range_mm"][1]:
+            raise ProtocolError(f"press + alt deadzone ({t['bottom_dead']} mm) {info['actuation_range_mm'][1]} mm'yi aşamaz")
+    return bytes(out)
+
+
+# ---------------------------------------------------------------- CLI
+
+def show(title, items):
+    print(f"\n[{title}]")
+    for k, v in items:
+        print(f"  {k:<28} {v}")
+
+
+def dump(kb, info):
+    prof = kb.read(GET_PROFILE, 64)[0]
+    func = kb.read(GET_FUNCTION, info["function_bytes"])
+    show("durum", [
+        ("profil (1-3)", prof + 1),
+        ("polling (byte 45)", {0: "8K", 1: "4K", 2: "2K", 3: "1K"}.get(func[45], func[45])),
+        ("Win kilidi (12)", func[12]), ("6KRO (13)", func[13]), ("WASD/ok takası (14)", func[14]),
+        ("Mac modu (26)", func[26]), ("travel ön ayarı (58)", func[58]), ("performans modu (63)", func[63]),
+        ("fonksiyon alanı (ham)", func.hex(" ")),
+    ])
+    default, keys, fn = (kb.read(c, info["keymap_bytes"]) for c in (GET_DEFAULT_KEYS, GET_KEYS, GET_FN_KEYS))
+    travel = kb.read(GET_TRAVEL, info["travel_bytes"])
+    adv = kb.read(GET_ADVANCED, info["advanced_bytes"])
+    size = info["travel_slot_bytes"]
+    print("\n[tuşlar]  slot  varsayılan  aktif     Fn        travel")
+    for slot in range(info["keymap_bytes"] // 3):
+        d, k, f = (m[slot * 3:slot * 3 + 3] for m in (default, keys, fn))
+        if not any(d):
+            continue
+        s = travel[slot * size:(slot + 1) * size]
+        line = f"          {slot:4}  {d.hex(' ')}    {k.hex(' ')}  {f.hex(' ')}  "
+        if len(s) == size:
+            t = parse_travel_slot(s, info["step_mm"])
+            line += f"{t['press']:.3f}/{t['release']:.3f} RT={'açık' if t['rt'] else 'kapalı'} {t['rt_press']:.3f}/{t['rt_release']:.3f} ölü={t['bottom_dead']:.3f} sw={t['switch']}"
+        if k[0] in ADVANCED:
+            line += f"  {ADVANCED[k[0]]}: {advanced_record(adv, k).hex(' ')}"
+        print(line)
+
+
+def changes(old, new):
+    return [(i, a, b) for i, (a, b) in enumerate(zip(old, new)) if a != b]
+
+
+def watch(kb, info):
+    size = info["function_bytes"]
+    old = kb.read(GET_FUNCTION, size)
+    print(f"\nbaşlangıç: {old.hex(' ')}\nizleniyor, tuşlara basabilirsiniz (Ctrl+C ile çık)", flush=True)
+    start = time.monotonic()
+    while True:
+        time.sleep(0.1)
+        new = kb.read(GET_FUNCTION, size)
+        if diff := changes(old, new):
+            print(f"{time.monotonic() - start:6.1f} sn  " + ", ".join(f"byte {i}: {a:02x} → {b:02x}" for i, a, b in diff), flush=True)
+            old = new
+
+
+def backup_dir():
+    return pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local/state") / "fgg-hid"
+
+
+def light_patch(info, command, value):
+    """Işık komutunu {ofset: byte} değişikliğine çevirir."""
+    if command == "color":
+        if value == "rainbow":
+            return {COLOR_MODE: 1}
+        if not re.fullmatch(r"#?[0-9a-fA-F]{6}", value):
+            raise ProtocolError("renk RRGGBB (ör. ff6000) ya da rainbow olmalı")
+        return {COLOR_MODE: 0} | dict(enumerate(bytes.fromhex(value.removeprefix("#")), RGB))
+    top = {"brightness": info["light_level_max"], "speed": info["light_speed_max"], "effect": len(EFFECTS) - 1}[command]
+    if not re.fullmatch(r"[0-9]{1,3}", value) or int(value) > top:
+        raise ProtocolError(f"{command} 0-{top} arasında bir sayı olmalı")
+    n = int(value)
+    # Cihazda hız terstir: küçük byte daha hızlı.
+    return {"brightness": {BRIGHTNESS: n}, "speed": {SPEED: top - n}, "effect": {EFFECT: n}}[command]
+
+
+def commit(kb, info, label, steps, backups):
+    """Bütün ayar yazmaları buradan geçer: yedekle, sırayla yaz, geri oku; bir sorun çıkarsa hepsini geri al.
+
+    steps: (ad, okuma komutu, yazma komutu, eski, yeni)
+    """
+    if info["product_id"] != PID:
+        raise ProtocolError("yazma yalnızca MAD 60 V2 için açık, bu model denenmedi")
+    steps = [s for s in steps if s[3] != s[4]]
+    if not steps:
+        print(f"\n{label}: zaten ayarlı, yazılmadı")
+        return
+    backups.mkdir(parents=True, exist_ok=True)
+    stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10**9:09}"
+    saved = []
+    for name, _, _, old, _ in steps:
+        saved.append(backups / f"{name}-{stamp}.hex")
+        saved[-1].write_text(old.hex(" ") + "\n")
+    files = ", ".join(map(str, saved))
+    try:
+        for _, _, set_cmd, _, new in steps:
+            kb.write(set_cmd, new)
+        for name, get_cmd, _, _, new in steps:
+            if diff := changes(new, kb.read(get_cmd, len(new))):
+                raise ProtocolError(f"geri okunan {name} alanı farklı: " + ", ".join(f"byte {i}: {a:02x} yerine {b:02x}" for i, a, b in diff[:8]))
+    except ProtocolError as e:
+        restored = True
+        for _, get_cmd, set_cmd, old, _ in reversed(steps):
+            try:
+                kb.write(set_cmd, old)
+                restored &= kb.read(get_cmd, len(old)) == old
+            except ProtocolError:
+                restored = False
+        state = "eski hâline döndürüldü" if restored else "ESKİ HÂLİNE DÖNDÜRÜLEMEDİ"
+        raise ProtocolError(f"{e}; {state}, yedek: {files}") from e
+    print(f"\n{label}: yazıldı, geri okunarak doğrulandı\nyedek: {files}")
+
+
+def patch_function(kb, info, label, patch, backups):
+    """Fonksiyon alanında yalnız patch'teki {ofset: byte} değerlerini değiştirir."""
+    old = kb.read(GET_FUNCTION, info["function_bytes"])
+    new = bytearray(old)
+    for i, byte in patch.items():
+        new[i] = byte
+    commit(kb, info, label, [("function", GET_FUNCTION, SET_FUNCTION, old, bytes(new))], backups)
+
+
+def set_light(kb, info, command, value, backups):
+    patch = light_patch(info, command, value)
+    label = f"{command} {value}" + (f" ({EFFECTS[patch[EFFECT]]})" if EFFECT in patch else "")
+    patch_function(kb, info, label, patch, backups)
+
+
+def set_polling(kb, info, rate, backups):
+    if rate not in POLLING:
+        raise ProtocolError("polling " + "|".join(reversed(POLLING)) + " olmalı")
+    patch_function(kb, info, f"polling {rate}", {POLLING_BYTE: POLLING[rate]}, backups)
+
+
+def set_profile(kb, info, number, backups):
+    """Kullanıcıya 1-3, cihazda 0-2. Profil değişince bütün ayar alanları da o profilinkiler olur."""
+    if number not in ("1", "2", "3"):
+        raise ProtocolError("profil 1-3 arasında olmalı")
+    old = kb.read(GET_PROFILE, 64)[:1]
+    commit(kb, info, f"profil {number}", [("profile", GET_PROFILE, SET_PROFILE, old, bytes([int(number) - 1]))], backups)
+
+
+def set_travel(kb, info, key, backups, **values):
+    slot = find_slot(kb.read(GET_DEFAULT_KEYS, info["keymap_bytes"]), key)
+    mode = kb.read(GET_FUNCTION, info["function_bytes"])[PERFORMANCE_BYTE]
+    if mode not in RT_STEP_MM:
+        raise ProtocolError(f"bilinmeyen performans modu: {mode}")
+    old, size = kb.read(GET_TRAVEL, info["travel_bytes"]), info["travel_slot_bytes"]
+    start = slot * size
+    patched = travel_patch(old[start:start + size], info, RT_STEP_MM[mode], **values)
+    label = f"{key} travel " + " ".join(f"{k}={v}" for k, v in parse_travel_slot(patched, info["step_mm"]).items())
+    commit(kb, info, label, [("travel", GET_TRAVEL, SET_TRAVEL, old, old[:start] + patched + old[start + size:])], backups)
+
+
+def set_socd(kb, info, key_a, key_b, backups, priority="last", off=False):
+    """Tuş çiftini SOCD kaydına bağlar ya da ayırır; diğer gelişmiş tuşların ofsetlerini yeniden hesaplar."""
+    default, keys = (kb.read(c, info["keymap_bytes"]) for c in (GET_DEFAULT_KEYS, GET_KEYS))
+    area = kb.read(GET_ADVANCED, info["advanced_bytes"])
+    a, b = find_slot(default, key_a), find_slot(default, key_b)
+    if a == b:
+        raise ProtocolError("SOCD için iki farklı tuş gerekir")
+    triplet = lambda m, slot: bytes(m[slot * 3:slot * 3 + 3])
+
+    groups = {}                   # kayıt ofseti -> (tür, kayıt, onu gösteren slotlar)
+    for slot in range(len(keys) // 3):
+        t = triplet(keys, slot)
+        if t[0] in ADVANCED:
+            start = u16(t, 1)
+            record = advanced_record(area, t) if start + 1 < len(area) else b""
+            if len(record) < 3 or record[0] != t[0] or start + len(record) > len(area):
+                raise ProtocolError(f"slot {slot} geçersiz bir gelişmiş tuş kaydını gösteriyor, dokunulmadı")
+            groups.setdefault(start, (t[0], record, []))[2].append(slot)
+    pair = next((start for start, (kind, _, slots) in groups.items() if kind == SOCD and set(slots) == {a, b}), None)
+    if pair is not None:
+        del groups[pair]
+    elif off:
+        raise ProtocolError(f"{key_a} ve {key_b} arasında SOCD yok")
+    else:
+        for name, slot in ((key_a, a), (key_b, b)):
+            if triplet(keys, slot) != triplet(default, slot):
+                raise ProtocolError(f"{name} zaten başka bir işleve atanmış, önce onu kaldırın")
+    if not off:
+        # kt, kc: 1 + HID usage ya da 2 + modifier maskesi
+        side = lambda slot: (slot, *((1, default[slot * 3 + 2]) if default[slot * 3 + 2] else (2, default[slot * 3 + 1])))
+        record = bytes((SOCD, SOCD_PRIORITY[priority] << 4 | 6, *side(a), *side(b)))
+        groups[len(area)] = (SOCD, record, [a, b])               # en sona
+
+    new_keys, new_area = bytearray(keys), bytearray()
+    for slot in (a, b):
+        new_keys[slot * 3:slot * 3 + 3] = triplet(default, slot)
+    for _, (kind, record, slots) in sorted(groups.items()):
+        for slot in slots:
+            new_keys[slot * 3:slot * 3 + 3] = bytes((kind, len(new_area) & 0xFF, len(new_area) >> 8))
+        new_area += record
+    if len(new_area) > len(area):
+        raise ProtocolError("gelişmiş tuş alanı dolu")
+    commit(kb, info, f"SOCD {key_a}+{key_b} " + ("kapalı" if off else priority), [
+        ("advanced", GET_ADVANCED, SET_ADVANCED, area, bytes(new_area.ljust(len(area), b"\0"))),
+        ("keys", GET_KEYS, SET_KEYS, keys, bytes(new_keys)),
+    ], backups)
+
+
+def selftest():
+    # Elle hesap: 0x12 + 0x38 = 0x4a
+    assert build_packet(0x12, length=56).hex() == "12000038" "4a00" "00"
+    # 16 bit taşma ve little-endian adres
+    p = build_packet(0x39, b"\xff" * 56, addr=0x0138)
+    assert p[:4].hex() == "39380138" and u16(p, 4) == 0x39 + 0x38 + 0x01 + 0x38 + 56 * 0xFF
+    assert len(to_report(p)) == 64
+    s = bytes.fromhex("78006e000a400a002c1005 00".replace(" ", ""))
+    assert parse_travel_slot(s, 0.01) == {"press": 1.2, "release": 1.1, "rt": True, "rt_press": 0.1,
+                                          "rt_release": 0.1, "bottom_dead": 0.44, "switch": 1, "top_dead": 0.05}
+    assert advanced_record(bytes.fromhex("0000" "8316010104030107" "ff"), bytes([0x83, 2, 0])).hex() == "8316010104030107"
+    assert changes(b"\0\4\2", b"\0\4\3") == [(2, 2, 3)]
+    print("selftest tamam")
+
+
+def parse_args():
+    common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)   # komuttan önce de sonra da geçerli
+    common.add_argument("--pid", type=lambda s: int(s, 0), help="farklı model için ürün kimliği (ör. 0x3256), yalnızca okuma")
+    common.add_argument("-v", "--verbose", action="store_true")
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], parents=[common])
+    ap.add_argument("--selftest", action="store_true")
+    sub = ap.add_subparsers(dest="command", metavar="komut")
+    add = lambda name, text: sub.add_parser(name, help=text, description=text, parents=[common])
+    add("info", "cihaz bilgisi (varsayılan)")
+    add("dump", "bütün okunabilir alanlar")
+    add("watch", "fonksiyon alanındaki değişiklikleri izle")
+    for name, text in zip(LIGHT_COMMANDS, ("parlaklık 0-4", "efekt hızı 0-4", "ışık efekti 0-18", "RRGGBB ya da rainbow")):
+        add(name, text).add_argument("value")
+    add("profile", "profil 1-3").add_argument("value")
+    add("polling", "polling rate").add_argument("value", choices=list(reversed(POLLING)))
+    p = add("travel", "bir tuşun tetikleme mesafesi ve Rapid Trigger ayarı (mm)")
+    p.add_argument("key")
+    for name in ("press", "release", "rt-press", "rt-release"):
+        p.add_argument(f"--{name}", type=float, metavar="MM")
+    p.add_argument("--rt", choices=("on", "off"))
+    p = add("socd", "iki tuş için SOCD (Snap Tap)")
+    p.add_argument("key_a")
+    p.add_argument("key_b")
+    p.add_argument("--priority", choices=SOCD_PRIORITY, default="last", help="last: son basılan (Snap Tap), neutral: ikisi de iptal, first/second: hep o tuş")
+    p.add_argument("--off", action="store_true", help="çifti kaldır")
+    return ap.parse_args()
+
+
+def run(kb, info, a):
+    backups = backup_dir()
+    if a.command in LIGHT_COMMANDS:
+        set_light(kb, info, a.command, a.value, backups)
+    elif a.command == "profile":
+        set_profile(kb, info, a.value, backups)
+    elif a.command == "polling":
+        set_polling(kb, info, a.value, backups)
+    elif a.command == "travel":
+        set_travel(kb, info, a.key, backups, press=a.press, release=a.release, rt=None if a.rt is None else a.rt == "on",
+                   rt_press=a.rt_press, rt_release=a.rt_release)
+    elif a.command == "socd":
+        set_socd(kb, info, a.key_a, a.key_b, backups, a.priority, a.off)
+    else:
+        show("cihaz bilgisi", info.items())
+        if a.command == "dump":
+            dump(kb, info)
+        elif a.command == "watch":
+            watch(kb, info)
+
+
+def main():
+    a = parse_args()
+    if a.selftest:
+        return selftest()
+    try:
+        with Keyboard(pid=getattr(a, "pid", PID), verbose=getattr(a, "verbose", False)) as kb:
+            info = parse_device_info(kb.read(GET_DEVICE_INFO, 64))
+            print(f"{kb.name}  ({kb.path.decode()})")
+            run(kb, info, a)
+    except KeyboardInterrupt:
+        print()
+    except ProtocolError as e:
+        sys.exit(f"hata: {e}")
+
+
+if __name__ == "__main__":
+    main()

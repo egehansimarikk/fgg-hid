@@ -1,0 +1,273 @@
+# fgg-hid
+
+Configure the **MAD 60 V2** magnetic-switch keyboard from the Linux command line, without the FGG HUB V2 web app.
+
+[English](#english) · [Türkçe](#türkçe) · [Full protocol notes (Turkish)](PROTOCOL.md)
+
+Unofficial project, not affiliated with or endorsed by the keyboard's manufacturer. Use at your own risk.
+
+## English
+
+### What it does
+
+- Actuation point, release point and Rapid Trigger, per key
+- SOCD / Snap Tap key pairs
+- Lighting: effect, brightness, speed, colour
+- Polling rate and onboard profile
+- Reads device info, key maps and every setting above
+
+It is a single Python file with no pip packages. The program's own messages are in Turkish.
+
+| Keyboard | USB ID | Status |
+|---|---|---|
+| MAD 60 V2, firmware 1.19 | `28e9:3256` | reading and writing tested |
+| Others that use FGG HUB V2 | various | untested; `--pid` allows reading only, writing is refused |
+
+### Install
+
+You need Python 3.9+ and hidapi:
+
+| Distribution | Command |
+|---|---|
+| Debian, Ubuntu | `sudo apt install libhidapi-hidraw0` |
+| Fedora | `sudo dnf install hidapi` |
+| Arch | `sudo pacman -S hidapi` |
+
+Then, from a copy of this repository:
+
+```sh
+./install.sh
+```
+
+Run it as your normal user; it asks for `sudo` itself. It installs two files:
+
+- `/usr/local/bin/fgg-hid`
+- `/etc/udev/rules.d/99-fgg-hid.rules`
+
+To remove both, run `./install.sh --uninstall`. You can also run `./fgg_hid.py` directly without installing, once the udev rule is in place.
+
+### udev permissions
+
+By default only root can open the keyboard's configuration interface. The rule gives access to the user logged in at the machine, not to every account.
+
+The same device nodes also carry key presses, so any program you run can read what you type on this keyboard while the rule is active. The official web app needs the same access on Linux.
+
+If you still get a permission error, unplug the keyboard and plug it back in. The rule relies on systemd-logind (or elogind); over SSH, use `sudo fgg-hid`.
+
+### Commands
+
+```sh
+fgg-hid                      # device info
+fgg-hid dump                 # every readable setting, key by key
+fgg-hid watch                # print setting bytes as they change (Ctrl+C to stop)
+
+# Actuation and Rapid Trigger, in mm. Only the options you give are changed.
+fgg-hid travel w --press 0.4 --release 0.2
+fgg-hid travel w --rt on --rt-press 0.2 --rt-release 0.2
+fgg-hid travel w --rt off
+
+# SOCD
+fgg-hid socd a d                       # Snap Tap: the last key pressed wins
+fgg-hid socd a d --priority neutral    # both held: neither is sent
+fgg-hid socd a d --priority first      # A always wins (second: D always wins)
+fgg-hid socd a d --off                 # remove the pair
+
+# Polling rate and profile
+fgg-hid polling 8k                     # 1k, 2k, 4k, 8k
+fgg-hid profile 2                      # 1-3; each profile has its own settings
+
+# Lighting
+fgg-hid brightness 3                   # 0-4
+fgg-hid speed 2                        # 0-4, higher is faster
+fgg-hid effect 10                      # 0-18, see below
+fgg-hid color ff6000                   # one colour, RRGGBB
+fgg-hid color rainbow                  # multicolour
+
+fgg-hid -v info                        # show raw packets
+fgg-hid travel --help                  # options of one command
+```
+
+**Key names:** `a`–`z`, `0`–`9`, `esc` `tab` `caps` `enter` `backspace` `space` `menu`, `lshift` `lctrl` `lalt` `lwin` and their `r…` versions, and symbols such as `-` `[` `;`. Names follow the US (ANSI) layout. Quote symbols the shell treats specially, for example `';'`.
+
+**Effects:** 0 wave, 1 cloud, 2 neon, 3 vortex, 4 flower, 5 flight, 6 rain, 7 flow, 8 colour mix, 9 breathing, 10 static, 11 ripple, 12 laser, 13 single point, 14 spread, 15 scan, 16 transition, 17 custom, 18 off.
+
+**Travel limits:** press and release 0.1–3.4 mm, Rapid Trigger up to 3.0 mm. The Rapid Trigger step depends on the keyboard's performance mode and is 0.02 mm in mode 3.
+
+### How writes are protected
+
+Every write goes through the same steps:
+
+1. Read the current setting and save it under `~/.local/state/fgg-hid/`.
+2. Change only the bytes involved and write the area back.
+3. Read it again and compare every byte. On any error or difference, write the old data back and report it.
+
+Out-of-range values are refused before anything is sent. The factory-reset (`0x20`) and firmware (`0xB1`–`0xB7`) commands are deliberately not implemented.
+
+There is no restore command yet: the backups are plain hex dumps of the area named in the file.
+
+### Protocol in brief
+
+- HID usage page `0xFF87`, usage `0x20`, report ID `0x06` in both directions, 64 bytes per report. There is no handshake.
+- Longer data is sent in 56-byte chunks; the address is a byte offset.
+
+| Byte | 0 | 1 | 2–3 | 4 | 5–6 | 7 | 8–63 |
+|---|---|---|---|---|---|---|---|
+| Field | `06` | command | address (LE) | length | checksum (LE) | result | data |
+
+- The checksum is the low 16 bits of the sum of command, address, length and data bytes. It is not a CRC.
+- Result is `55` for success and `0F` for failure. Replies echo the request's checksum.
+
+| Read / write | Area |
+|---|---|
+| `12` / – | device info |
+| `14` / `15` | lighting, polling rate and other general settings, 64 bytes |
+| `17` / `18` | main key map, 3 bytes per key |
+| `30` / `31` | active profile |
+| `38` / `39` | travel: actuation, Rapid Trigger, dead zones, 12 bytes per key |
+| `3A` / `3B` | advanced key records (SOCD, DKS, MT, TGL, RS, END) |
+
+[PROTOCOL.md](PROTOCOL.md) has all known commands and byte layouts, marked by how well each is verified. Macros, light direction and per-key RGB writing are not covered yet.
+
+### Development
+
+```sh
+python3 -m unittest          # write path, against a simulated keyboard
+./fgg_hid.py --selftest      # packet encoding
+```
+
+## Türkçe
+
+**MAD 60 V2** manyetik switch'li klavyeyi, FGG HUB V2 web uygulaması olmadan Linux komut satırından ayarlar.
+
+Resmî olmayan bir projedir, klavyenin üreticisiyle bağlantısı yoktur. Sorumluluk kullanıcıya aittir.
+
+### Neler yapar
+
+- Tuş başına tetikleme mesafesi, bırakma mesafesi ve Rapid Trigger
+- SOCD / Snap Tap tuş çiftleri
+- Işık: efekt, parlaklık, hız, renk
+- Polling rate ve klavye profili
+- Cihaz bilgisini, tuş haritalarını ve yukarıdaki bütün ayarları okuma
+
+Tek bir Python dosyasıdır, pip paketi istemez.
+
+| Klavye | USB kimliği | Durum |
+|---|---|---|
+| MAD 60 V2, firmware 1.19 | `28e9:3256` | okuma ve yazma denendi |
+| FGG HUB V2 kullanan diğerleri | çeşitli | denenmedi; `--pid` ile yalnızca okunur, yazma reddedilir |
+
+### Kurulum
+
+Python 3.9+ ve hidapi gerekir:
+
+| Dağıtım | Komut |
+|---|---|
+| Debian, Ubuntu | `sudo apt install libhidapi-hidraw0` |
+| Fedora | `sudo dnf install hidapi` |
+| Arch | `sudo pacman -S hidapi` |
+
+Sonra bu deponun bir kopyasında:
+
+```sh
+./install.sh
+```
+
+Normal kullanıcınızla çalıştırın, `sudo` parolasını kendisi ister. İki dosya kurar:
+
+- `/usr/local/bin/fgg-hid`
+- `/etc/udev/rules.d/99-fgg-hid.rules`
+
+İkisini de kaldırmak için `./install.sh --uninstall` çalıştırın. udev kuralı kuruluysa `./fgg_hid.py` dosyasını doğrudan da çalıştırabilirsiniz.
+
+### udev izinleri
+
+Klavyenin ayar arayüzünü normalde yalnızca root açabilir. Kural, erişimi bütün hesaplara değil, bilgisayarın başında oturum açmış kullanıcıya verir.
+
+Aynı aygıt düğümlerinden tuş basışları da geçer. Yani kural etkinken çalıştırdığınız her program bu klavyede yazdıklarınızı okuyabilir. Resmî web uygulaması da Linux'ta aynı erişimi ister.
+
+Yine de izin hatası alırsanız klavyeyi çıkarıp takın. Kural systemd-logind (ya da elogind) ister; SSH üzerinden `sudo fgg-hid` kullanın.
+
+### Komutlar
+
+```sh
+fgg-hid                      # cihaz bilgisi
+fgg-hid dump                 # okunabilen bütün ayarlar, tuş tuş
+fgg-hid watch                # değişen ayar byte'larını yaz (Ctrl+C ile çık)
+
+# Tetikleme ve Rapid Trigger, mm. Yalnızca verdiğiniz değerler değişir.
+fgg-hid travel w --press 0.4 --release 0.2
+fgg-hid travel w --rt on --rt-press 0.2 --rt-release 0.2
+fgg-hid travel w --rt off
+
+# SOCD
+fgg-hid socd a d                       # Snap Tap: son basılan tuş kazanır
+fgg-hid socd a d --priority neutral    # ikisi de basılıysa hiçbiri gitmez
+fgg-hid socd a d --priority first      # hep A kazanır (second: hep D)
+fgg-hid socd a d --off                 # çifti kaldır
+
+# Polling rate ve profil
+fgg-hid polling 8k                     # 1k, 2k, 4k, 8k
+fgg-hid profile 2                      # 1-3; her profilin ayarları ayrıdır
+
+# Işık
+fgg-hid brightness 3                   # 0-4
+fgg-hid speed 2                        # 0-4, büyük değer daha hızlı
+fgg-hid effect 10                      # 0-18, aşağıya bakın
+fgg-hid color ff6000                   # tek renk, RRGGBB
+fgg-hid color rainbow                  # çok renkli
+
+fgg-hid -v info                        # ham paketleri göster
+fgg-hid travel --help                  # tek bir komutun seçenekleri
+```
+
+**Tuş adları:** `a`–`z`, `0`–`9`, `esc` `tab` `caps` `enter` `backspace` `space` `menu`, `lshift` `lctrl` `lalt` `lwin` ve bunların `r…` hâlleri, `-` `[` `;` gibi semboller. Adlar ABD (ANSI) düzenine göredir. Kabuğun özel saydığı sembolleri tırnak içinde yazın, ör. `';'`.
+
+**Efektler:** 0 dalga, 1 bulut, 2 neon, 3 girdap, 4 çiçek, 5 uçuş, 6 yağmur, 7 akış, 8 renk karışımı, 9 nefes, 10 sabit, 11 dalgacık, 12 lazer, 13 tek nokta, 14 yayılma, 15 tarama, 16 geçiş, 17 özel, 18 kapalı.
+
+**Travel sınırları:** press ve release 0,1–3,4 mm, Rapid Trigger en çok 3,0 mm. Rapid Trigger adımı klavyenin performans moduna bağlıdır, mod 3'te 0,02 mm'dir. Komutta ondalık ayırıcı noktadır.
+
+### Yazmalar nasıl korunuyor
+
+Her yazma aynı adımlardan geçer:
+
+1. Geçerli ayar okunur ve `~/.local/state/fgg-hid/` altına yedeklenir.
+2. Yalnızca ilgili byte'lar değiştirilip alan geri yazılır.
+3. Alan yeniden okunur ve bütün byte'lar karşılaştırılır. Hata ya da fark varsa eski veri geri yazılır ve bildirilir.
+
+Sınır dışı değerler hiçbir şey gönderilmeden reddedilir. Fabrika ayarı (`0x20`) ve firmware (`0xB1`–`0xB7`) komutları bilerek eklenmedi.
+
+Henüz geri yükleme komutu yok: yedekler, adı dosyada geçen alanın düz hex dökümüdür.
+
+### Protokol özeti
+
+- HID usage page `0xFF87`, usage `0x20`, iki yönde de report ID `0x06`, rapor başına 64 byte. El sıkışma yok.
+- Uzun veri 56 byte'lık parçalarla gider; adres, byte ofsetidir.
+
+| Byte | 0 | 1 | 2–3 | 4 | 5–6 | 7 | 8–63 |
+|---|---|---|---|---|---|---|---|
+| Alan | `06` | komut | adres (LE) | uzunluk | checksum (LE) | sonuç | veri |
+
+- Checksum; komut, adres, uzunluk ve veri byte'ları toplamının alt 16 bitidir. CRC değildir.
+- Sonuç başarılıysa `55`, başarısızsa `0F`. Yanıt, isteğin checksum'ını yineler.
+
+| Okuma / yazma | Alan |
+|---|---|
+| `12` / – | cihaz bilgisi |
+| `14` / `15` | ışık, polling rate ve diğer genel ayarlar, 64 byte |
+| `17` / `18` | ana tuş haritası, tuş başına 3 byte |
+| `30` / `31` | etkin profil |
+| `38` / `39` | travel: tetikleme, Rapid Trigger, deadzone, tuş başına 12 byte |
+| `3A` / `3B` | gelişmiş tuş kayıtları (SOCD, DKS, MT, TGL, RS, END) |
+
+Bilinen bütün komutlar ve byte düzenleri, ne kadar doğrulandıklarıyla birlikte [PROTOCOL.md](PROTOCOL.md) dosyasında. Makrolar, ışık yönü ve tuş başına RGB yazma henüz yok.
+
+### Geliştirme
+
+```sh
+python3 -m unittest          # yazma yolu, sahte klavyeyle
+./fgg_hid.py --selftest      # paket kodlama
+```
+
+## License / Lisans
+
+[GPL-3.0-only](LICENSE)
