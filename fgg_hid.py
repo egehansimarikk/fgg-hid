@@ -13,6 +13,8 @@ Bağımlılık: yalnızca sistemdeki libhidapi-hidraw (Debian/Ubuntu: libhidapi-
     ./fgg_hid.py color ff6000 tek renk (RRGGBB) ya da çok renkli için: color rainbow
     ./fgg_hid.py keycolor all=000000 w,a,s,d=00ff00   tuş başına renk (efekt 17'de görünür)
     ./fgg_hid.py travel w --press 0.4 --release 0.2 --rt on --rt-press 0.2 --rt-release 0.2   (mm)
+    ./fgg_hid.py preset game  hazır travel ayarı, balance | game | limit
+    ./fgg_hid.py set winlock on    cihaz ayarları; yalnız "set" hepsini gösterir
     ./fgg_hid.py socd a d     Snap Tap: son basılan kazanır (--priority last|neutral|first|second, --off)
     ./fgg_hid.py map caps esc tuş atama (--layer fn, --reset); yalnız "map" değişenleri listeler
     ./fgg_hid.py mt caps --tap esc --hold lctrl    gelişmiş tuşlar: mt, tgl, end, rs, dks; listesi: advanced
@@ -92,8 +94,23 @@ DKS_OUTPUTS, DKS_POINTS, DKS_DOWN = 4, 4, 0x8000               # nokta 1, 2 basa
 MACRO_SLOTS, MACRO_HEADER = 20, 8                              # uygulama da hep 20 yuva yazar
 MACRO, MACRO_COUNTED = 0x50, 0x51                              # tuş haritasında [tür, yuva, kip ya da tekrar sayısı]
 MACRO_MODES = {"once": 0, "hold": 1, "toggle": 2, "hold-cut": 3}
-MACRO_KEY, MACRO_MODIFIER, MACRO_DOWN = 1, 2, 0x80             # olayın son byte'ı: tür, bit 7 = basış
-LIGHT_COMMANDS = ("brightness", "speed", "effect", "direction", "color")
+MACRO_KEY, MACRO_MODIFIER, MACRO_MOUSE, MACRO_DOWN = 1, 2, 3, 0x80             # olayın son byte'ı: tür, bit 7 = basış
+LIGHT_COMMANDS = ("brightness", "speed", "effect", "direction", "color", "trigger-color")
+TRIGGER_COLOR, TRIGGER_COLORS = 10, 4                          # efekt 16'nın renk seti
+SWITCH_TYPES = ("Lime", "White Horse")                         # 青柠磁轴, 白马轴
+PRESET_BYTE, PRESETS = 58, {"custom": 0, "balance": 1, "game": 2, "limit": 3}
+WASD = ("w", "a", "s", "d")
+GAME_KEYS = ("1", "2", "3", "4", "q", "e", "r", "x", "c", "space", "lctrl", "caps", "lshift")
+OPTIONS = {                                                    # aç/kapa ayarları: ad -> (byte, açıklama)
+    "winlock": (12, "Win tuşunu kilitle"),
+    "6kro": (13, "NKRO yerine 6 tuş sınırı"),
+    "wasd-swap": (14, "WASD ile ok tuşlarını değiştir"),
+    "mac": (26, "Mac düzeni"),
+    "light-speed": (59, "ışık hızı modu: ışık işini azaltıp gecikmeyi düşürür"),
+    "anti-mistouch": (61, "yanlış basma koruması"),
+    "combo-boost": (62, "seri basma iyileştirmesi"),
+}
+LIGHT_OFF_BYTE, LIGHT_OFF_MAX_MIN = 23, 1000                   # u16 LE, saniye
 
 
 class ProtocolError(Exception):
@@ -339,6 +356,8 @@ ACTIONS = {name: bytes.fromhex(code) for name, code in {
     "speed+": "602400", "speed-": "602500", "effect-next": "602c00", "effect-prev": "607300", "color-next": "602a00", "color-prev": "607400",
     "profile1": "626d00", "profile2": "626e00", "profile3": "626f00", "launcher": "607700"}.items()}
 
+MOUSE_BUTTONS = {name: triplet[1] for name, triplet in ACTIONS.items() if triplet[0] == 0x40}
+
 
 def parse_action(text):
     """"esc", "lctrl+c", "vol+" gibi bir işi tuş haritasındaki üçlüye çevirir."""
@@ -528,12 +547,12 @@ def parse_macro_words(words, delay):
         if action not in ("", "down", "up") or ":" in word and not action:
             raise ProtocolError(f"{word!r}: tuş, tuş+tuş, tuş:down, tuş:up ya da 50ms biçiminde olmalı")
         for name in names:
-            if name not in KEYS:
-                raise ProtocolError(f"bilinmeyen tuş: {name!r}. Adlar: " + " ".join(KEYS))
+            if name not in KEYS and name not in MOUSE_BUTTONS:
+                raise ProtocolError(f"bilinmeyen tuş: {name!r}. Adlar: " + " ".join([*KEYS, *MOUSE_BUTTONS]))
         steps = [(n, True) for n in names if action != "up"] + [(n, False) for n in reversed(names) if action != "down"]
         for name, down in steps:
-            modifier, usage = KEYS[name]
-            key = (usage, MACRO_KEY) if usage else (modifier, MACRO_MODIFIER)
+            modifier, usage = KEYS.get(name, (0, 0))
+            key = (MOUSE_BUTTONS[name], MACRO_MOUSE) if name in MOUSE_BUTTONS else (usage, MACRO_KEY) if usage else (modifier, MACRO_MODIFIER)
             if down == (key in held):
                 raise ProtocolError(f"{word!r}: {name} zaten " + ("basılı" if down else "basılı değil"))
             held.append(key) if down else held.remove(key)
@@ -550,10 +569,11 @@ def key_name(modifier, usage):
 
 
 def macro_words(events):
-    """parse_macro_words'ün okuyabileceği yazım; bu programın yazmadığı olaylar (ör. fare) ham gösterilir."""
+    """parse_macro_words'ün okuyabileceği yazım; tanınmayan olaylar ham gösterilir."""
     words = []
     for ms, code, kind in events:
-        name = {MACRO_KEY: key_name(0, code), MACRO_MODIFIER: key_name(code, 0)}.get(kind & ~MACRO_DOWN)
+        name = {MACRO_KEY: key_name(0, code), MACRO_MODIFIER: key_name(code, 0),
+                MACRO_MOUSE: next((n for n, button in MOUSE_BUTTONS.items() if button == code), None)}.get(kind & ~MACRO_DOWN)
         words += [f"{name or f'<{kind & ~MACRO_DOWN}/{code:02x}>'}:{'down' if kind & MACRO_DOWN else 'up'}", f"{ms}ms"]
     return words
 
@@ -568,9 +588,10 @@ def binding_text(triplet):
     return f"M{triplet[1] + 1} ({how})"
 
 
-def travel_patch(slot, info, rt_step, press=None, release=None, rt=None, rt_press=None, rt_release=None):
-    """Bir travel slotunun yeni hâli. Verilmeyen alanlar, deadzone'lar ve switch türü aynen kalır."""
-    if all(v is None for v in (press, release, rt, rt_press, rt_release)):
+def travel_patch(slot, info, rt_step, press=None, release=None, rt=None, rt_press=None, rt_release=None,
+                 bottom_dead=None, top_dead=None, switch=None):
+    """Bir travel slotunun yeni hâli. Verilmeyen alanlar aynen kalır."""
+    if all(v is None for v in (press, release, rt, rt_press, rt_release, bottom_dead, top_dead, switch)):
         raise ProtocolError("değiştirilecek bir travel değeri verin")
     out, step = bytearray(slot), info["step_mm"]
 
@@ -588,9 +609,18 @@ def travel_patch(slot, info, rt_step, press=None, release=None, rt=None, rt_pres
     put(2, 0xFFFF, release, info["actuation_range_mm"], step, "release")
     put(4, 0x1FFF, rt_press, rt_limits, rt_step, "rt-press")
     put(6, 0x1FFF, rt_release, rt_limits, rt_step, "rt-release")
+    dead_limits = (0, info["bottom_deadzone_max_mm"])
+    put(8, 0x0FFF, bottom_dead, dead_limits, step, "alt deadzone")
+    if top_dead is not None and len(out) < 12:
+        raise ProtocolError("bu klavyede üst deadzone ayarı yok")
+    put(10, 0xFFFF, top_dead, dead_limits, step, "üst deadzone")
+    if switch is not None:
+        if switch not in range(len(SWITCH_TYPES)):
+            raise ProtocolError("switch türü " + ", ".join(f"{i} ({n})" for i, n in enumerate(SWITCH_TYPES)) + " olmalı")
+        out[9] = out[9] & 0x0F | switch << 4
     if rt is not None:
         out[5] = out[5] & ~0x40 | (0x40 if rt else 0)
-    if press is not None or release is not None:
+    if press is not None or release is not None or bottom_dead is not None:
         t = parse_travel_slot(out, step)
         if t["release"] > t["press"]:
             raise ProtocolError(f"release ({t['release']} mm) press'ten ({t['press']} mm) büyük olamaz, ikisini birlikte verin")
@@ -677,6 +707,10 @@ def light_patch(info, command, value):
         if value not in DIRECTIONS:
             raise ProtocolError("direction " + "|".join(DIRECTIONS) + " olmalı")
         return {DIRECTION: DIRECTIONS[value]}
+    if command == "trigger-color":
+        if value not in map(str, range(TRIGGER_COLORS)):
+            raise ProtocolError(f"trigger-color 0-{TRIGGER_COLORS - 1} arasında olmalı")
+        return {TRIGGER_COLOR: int(value)}
     top = {"brightness": info["light_level_max"], "speed": info["light_speed_max"], "effect": len(EFFECTS) - 1}[command]
     if not re.fullmatch(r"[0-9]{1,3}", value) or int(value) > top:
         raise ProtocolError(f"{command} 0-{top} arasında bir sayı olmalı")
@@ -743,10 +777,7 @@ def commit(kb, info, label, steps, backups):
 def patch_function(kb, info, label, patch, backups):
     """Fonksiyon alanında yalnız patch'teki {ofset: byte} değerlerini değiştirir."""
     old = read_area(kb, info, "function")
-    new = bytearray(old)
-    for i, byte in patch.items():
-        new[i] = byte
-    return commit(kb, info, label, [("function", old, bytes(new))], backups)
+    return commit(kb, info, label, [("function", old, patched(old, patch))], backups)
 
 
 def set_light(kb, info, command, value, backups):
@@ -768,16 +799,125 @@ def set_profile(kb, info, number, backups):
     return commit(kb, info, f"profil {number}", [("profile", read_area(kb, info, "profile"), bytes([int(number) - 1]))], backups)
 
 
-def set_travel(kb, info, key, backups, **values):
-    slot = find_slot(kb.read(GET_DEFAULT_KEYS, info["keymap_bytes"]), key)
-    mode = kb.read(GET_FUNCTION, info["function_bytes"])[PERFORMANCE_BYTE]
-    if mode not in RT_STEP_MM:
-        raise ProtocolError(f"bilinmeyen performans modu: {mode}")
-    old, size = kb.read(GET_TRAVEL, info["travel_bytes"]), info["travel_slot_bytes"]
-    start = slot * size
-    patched = travel_patch(old[start:start + size], info, RT_STEP_MM[mode], **values)
-    label = f"{key} travel " + " ".join(f"{k}={v}" for k, v in parse_travel_slot(patched, info["step_mm"]).items())
-    return commit(kb, info, label, [("travel", old, old[:start] + patched + old[start + size:])], backups)
+def option_value(function, name):
+    """Bir cihaz ayarının şimdiki değeri: on | off ya da dakika."""
+    if name == "light-off":
+        return str(-(-u16(function, LIGHT_OFF_BYTE) // 60))
+    return "on" if function[OPTIONS[name][0]] else "off"
+
+
+def set_option(kb, info, name, value, backups):
+    if name == "light-off":
+        if not re.fullmatch(r"[0-9]{1,4}", value) or not 1 <= int(value) <= LIGHT_OFF_MAX_MIN:
+            raise ProtocolError(f"light-off 1-{LIGHT_OFF_MAX_MIN} dakika olmalı")
+        seconds = int(value) * 60
+        patch = {LIGHT_OFF_BYTE: seconds & 0xFF, LIGHT_OFF_BYTE + 1: seconds >> 8}
+    elif name not in OPTIONS or value not in ("on", "off"):
+        raise ProtocolError("ayar on|off olmalı: " + ", ".join(OPTIONS) + "; ya da light-off <dakika>")
+    else:
+        patch = {OPTIONS[name][0]: int(value == "on")}
+    return patch_function(kb, info, f"{name} {value}", patch, backups)
+
+
+def show_options(kb, info):
+    function = read_area(kb, info, "function")
+    show("ayarlar", [(f"{name} {option_value(function, name)}", text) for name, (_, text) in OPTIONS.items()] + [
+        (f"light-off {option_value(function, 'light-off')}", "bu kadar dakika basılmazsa ışığı kapat"),
+        (f"performance {RT_STEP_MM.get(function[PERFORMANCE_BYTE], '?')}", "RT adımı (mm)")])
+
+
+def parse_slots(default, names):
+    """"caps", "w,a,s,d", "fn" ya da "all" -> slotlar."""
+    slots = []
+    for name in [names] if names in KEYS else names.split(","):      # "," da bir tuş adıdır
+        if name.lower() == "all":
+            slots += key_slots(default)
+        elif name.lower() == "fn":
+            slots += [i for i in key_slots(default) if default[i * 3:i * 3 + 3] == FN_KEY]
+        else:
+            slots.append(find_slot(default, name))
+    return slots
+
+
+def rt_step(function):
+    if function[PERFORMANCE_BYTE] not in RT_STEP_MM:
+        raise ProtocolError(f"bilinmeyen performans modu: {function[PERFORMANCE_BYTE]}")
+    return RT_STEP_MM[function[PERFORMANCE_BYTE]]
+
+
+def patched(data, patch):
+    out = bytearray(data)
+    for i, byte in patch.items():
+        out[i] = byte
+    return bytes(out)
+
+
+def set_travel(kb, info, keys, backups, **values):
+    """Bir ya da birkaç tuşun (parse_slots) travel ayarı. Uygulama gibi hazır ayarı da "özel" yapar."""
+    slots = parse_slots(kb.read(GET_DEFAULT_KEYS, info["keymap_bytes"]), keys)
+    function, old, size = read_area(kb, info, "function"), read_area(kb, info, "travel"), info["travel_slot_bytes"]
+    new = bytearray(old)
+    for slot in slots:
+        cut = slice(slot * size, (slot + 1) * size)
+        new[cut] = travel_patch(old[cut], info, rt_step(function), **values)
+    label = f"{keys} travel " + " ".join(f"{k}={v}" for k, v in parse_travel_slot(new[slots[0] * size:][:size], info["step_mm"]).items()
+                                         if len(slots) == 1 or values.get(k) is not None)
+    steps = [("travel", old, bytes(new))]
+    if new != old:
+        steps.insert(0, ("function", function, patched(function, {PRESET_BYTE: PRESETS["custom"]})))
+    return commit(kb, info, label, steps, backups)
+
+
+def default_travel_slot(info):
+    """Cihaz bilgisindeki fabrika değerleriyle bir slot (uygulamadaki buildDefaultKeyTravelTemplate)."""
+    raw = lambda name: round(info[f"default_{name}_mm"] / info["step_mm"])
+    words = [raw("press"), raw("release"), raw("rt_press") | (0x4000 if info["default_rt_enabled"] else 0), raw("rt_release"),
+             info["default_switch_type"] << 12 | raw("bottom_deadzone"), raw("top_deadzone")]
+    return b"".join(n.to_bytes(2, "little") for n in words)[:info["travel_slot_bytes"]]
+
+
+def travel_preset(info, default_keys, travel, name, grid):
+    """Uygulamadaki getPresetConfig/applyPreset. İki fark: RT, performans modunun adımına yuvarlanır; release press'i aşmaz."""
+    names = lambda keys: {find_slot(default_keys, key) for key in keys if (0x10, *KEYS[key]) in present}
+    present = {tuple(default_keys[i:i + 3]) for i in range(0, len(default_keys), 3)}
+    wasd, game = names(WASD), names(GAME_KEYS)
+    # press, RT, alt deadzone (mm)
+    pick = {"balance": lambda slot: (1.0, 0.1, 0.1),
+            "limit": lambda slot: (0.5, 0.005, 0.05) if slot in wasd else (1.0, 0.01, 0.05),
+            "game": lambda slot: (1.0, 0.01, 0.1) if slot in wasd else (1.0 if slot in game else 1.5, 0.1, 0.1)}[name]
+    size, out = info["travel_slot_bytes"], b""
+    for slot in range(len(travel) // size):
+        press, rt, dead = pick(slot)
+        rt = max(grid, round(round(rt / grid) * grid, 4))
+        out += travel_patch(default_travel_slot(info), info, grid, press=press, release=min(press, info["default_release_mm"]), rt=True, rt_press=rt,
+                            rt_release=rt, bottom_dead=dead, switch=travel[slot * size + 9] >> 4)
+    return out
+
+
+def set_travel_preset(kb, info, name, backups):
+    """Bütün tuşların travel ayarını hazır bir ayarla değiştirir; switch türleri kalır."""
+    if name not in PRESETS or name == "custom":
+        raise ProtocolError("hazır ayar " + "|".join(n for n in PRESETS if n != "custom") + " olmalı")
+    function, old = read_area(kb, info, "function"), read_area(kb, info, "travel")
+    new = travel_preset(info, kb.read(GET_DEFAULT_KEYS, info["keymap_bytes"]), old, name, rt_step(function))
+    return commit(kb, info, f"travel hazır ayarı {name}", [("function", function, patched(function, {PRESET_BYTE: PRESETS[name]})), ("travel", old, new)], backups)
+
+
+def set_performance(kb, info, step, backups):
+    """RT adımını (mm) değiştirir ve uygulama gibi bütün travel değerlerini yeni adıma yuvarlar."""
+    mode = next((m for m, mm in RT_STEP_MM.items() if str(mm) == str(step)), None)
+    if mode is None:
+        raise ProtocolError("performance " + "|".join(str(mm) for mm in reversed(RT_STEP_MM.values())) + " mm olmalı")
+    function, old = read_area(kb, info, "function"), read_area(kb, info, "travel")
+    grid, top, new = round(RT_STEP_MM[mode] / info["step_mm"]), round(info["actuation_range_mm"][1] / info["step_mm"]), bytearray(old)
+    for start in range(0, len(old), info["travel_slot_bytes"]):
+        for offset, mask in ((0, 0xFFFF), (2, 0xFFFF), (4, 0x3FFF), (6, 0x3FFF), (8, 0x0FFF)):
+            word = u16(old, start + offset)
+            value = word & mask
+            if value or offset != 8:                              # alt deadzone 0 kalabilir
+                value = min(top, max(grid, (2 * value + grid - 1) // (2 * grid) * grid))      # en yakın kat, tam ortadaysa küçüğü
+            new[start + offset:start + offset + 2] = (word & ~mask | value).to_bytes(2, "little")
+    return commit(kb, info, f"performans modu {step} mm", [("function", function, patched(function, {PERFORMANCE_BYTE: mode})), ("travel", old, bytes(new))], backups)
 
 
 def set_advanced(kb, info, label, keys, kind, make_record, backups, off=False):
@@ -1033,15 +1173,8 @@ def set_key_colors(kb, info, assignments, backups):
         if not sep or not names:
             raise ProtocolError(f"{item!r}: tuş=RRGGBB biçiminde olmalı, ör. caps=ff6000")
         rgb = parse_color(color)
-        for name in [names] if names in KEYS else names.split(","):
-            if name.lower() == "all":
-                slots = key_slots(default)
-            elif name.lower() == "fn":
-                slots = [i for i in key_slots(default) if default[i * 3:i * 3 + 3] == FN_KEY]
-            else:
-                slots = [find_slot(default, name)]
-            for slot in slots:
-                new[slot * 3:slot * 3 + 3] = rgb
+        for slot in parse_slots(default, names):
+            new[slot * 3:slot * 3 + 3] = rgb
     return commit(kb, info, "keycolor " + " ".join(assignments), [("colors", old, bytes(new))], backups)
 
 
@@ -1146,7 +1279,7 @@ def parse_args():
     add("info", "cihaz bilgisi (varsayılan)")
     add("dump", "bütün okunabilir alanlar")
     add("watch", "fonksiyon alanındaki değişiklikleri izle")
-    for name, text in zip(LIGHT_COMMANDS, ("parlaklık 0-4", "efekt hızı 0-4", "ışık efekti 0-18", "efekt yönü cw|ccw", "RRGGBB ya da rainbow")):
+    for name, text in zip(LIGHT_COMMANDS, ("parlaklık 0-4", "efekt hızı 0-4", "ışık efekti 0-18", "efekt yönü cw|ccw", "RRGGBB ya da rainbow", "efekt 16'nın renk seti 0-3")):
         add(name, text).add_argument("value")
     add("profile", "profil 1-3").add_argument("value")
     add("polling", "polling rate").add_argument("value", choices=list(reversed(POLLING)))
@@ -1154,11 +1287,17 @@ def parse_args():
         help="ör. caps=ff6000 w,a,s,d=00ff00 all=000000; soldan sağa uygulanır")
     add("restore", "yedekleri listele ya da birini geri yükle").add_argument("which", nargs="?", metavar="NO",
         help="listedeki numara ya da kimlik; verilmezse yedekler listelenir")
-    p = add("travel", "bir tuşun tetikleme mesafesi ve Rapid Trigger ayarı (mm)")
-    p.add_argument("key")
-    for name in ("press", "release", "rt-press", "rt-release"):
+    p = add("travel", "tuşların tetikleme mesafesi, Rapid Trigger ve deadzone ayarı (mm)")
+    p.add_argument("key", help="caps | w,a,s,d | fn | all")
+    p.add_argument("--switch", type=int, choices=range(len(SWITCH_TYPES)), help=", ".join(f"{i}: {n}" for i, n in enumerate(SWITCH_TYPES)))
+    for name in ("press", "release", "rt-press", "rt-release", "bottom-dead", "top-dead"):
         p.add_argument(f"--{name}", type=float, metavar="MM")
     p.add_argument("--rt", choices=("on", "off"))
+    add("preset", "bütün tuşlara hazır travel ayarı").add_argument("value", choices=[n for n in PRESETS if n != "custom"])
+    add("performance", "RT adımı (mm); travel değerleri de bu adıma yuvarlanır").add_argument("value", choices=[str(v) for v in reversed(RT_STEP_MM.values())])
+    p = add("set", "cihaz ayarları; ad verilmezse hepsini göster")
+    p.add_argument("name", nargs="?", choices=[*OPTIONS, "light-off"])
+    p.add_argument("value", nargs="?", metavar="on|off|DAKİKA")
     p = add("map", "tuşa başka bir iş ata; tuş verilmezse değiştirilmiş tuşları göster")
     p.add_argument("key", nargs="?")
     p.add_argument("action", nargs="?", metavar="İŞ", help="esc | lctrl+c | " + " | ".join(ACTIONS))
@@ -1232,7 +1371,13 @@ def run(kb, info, a):
         return restore(kb, info, a.which, backups) if a.which else show_backups(kb, info, backups)
     elif a.command == "travel":
         return set_travel(kb, info, a.key, backups, press=a.press, release=a.release, rt=None if a.rt is None else a.rt == "on",
-                   rt_press=a.rt_press, rt_release=a.rt_release)
+                          rt_press=a.rt_press, rt_release=a.rt_release, bottom_dead=a.bottom_dead, top_dead=a.top_dead, switch=a.switch)
+    elif a.command == "preset":
+        return set_travel_preset(kb, info, a.value, backups)
+    elif a.command == "performance":
+        return set_performance(kb, info, a.value, backups)
+    elif a.command == "set":
+        return set_option(kb, info, a.name, a.value or "", backups) if a.name else show_options(kb, info)
     elif a.command == "map":
         if a.key is None:
             return show_keymap(kb, info)

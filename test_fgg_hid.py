@@ -14,7 +14,9 @@ import fgg_hid as f
 FUNCTION = bytes.fromhex("0004030200" "01ff000000") + bytes(range(10, 58)) + bytes([5, 0, 0, 1, 1, 3])
 INFO = {"product_id": f.PID, "function_bytes": 64, "keymap_bytes": 384, "travel_bytes": 1536, "travel_slot_bytes": 12,
         "advanced_bytes": 1024, "macro_bytes": 2048, "light_level_max": 4, "light_speed_max": 4, "step_mm": 0.001,
-        "actuation_range_mm": (0.1, 3.4), "rt_range_mm": (0.001, 3.0)}
+        "actuation_range_mm": (0.1, 3.4), "rt_range_mm": (0.001, 3.0), "bottom_deadzone_max_mm": 1.0,
+        "default_press_mm": 1.5, "default_release_mm": 1.5, "default_rt_enabled": False, "default_rt_press_mm": 1.0, "default_rt_release_mm": 1.0,
+        "default_bottom_deadzone_mm": 0.3, "default_top_deadzone_mm": 0.1, "default_switch_type": 1}
 EQUAL, CAPS, A, S, D, BLANK, SHIFT, COMMA, FN = 12, 28, 29, 30, 31, 40, 42, 51, 69
 # press 1.6, release 1.2, RT kapalı 1.0/1.0, alt deadzone 0.1, switch 1, üst deadzone 0.1
 SLOT = bytes.fromhex("4006 b004 e803 e803 6410 6400")
@@ -105,6 +107,9 @@ class SetLight(WriteCase):
         self.set(self.kb, "cw", command="direction")
         self.assertEqual(self.kb.areas[0x14], FUNCTION)
 
+    def test_trigger_color_changes_only_byte_10(self):
+        self.assertEqual(self.changed("trigger-color", 3), [(10, 10, 3)])
+
     def test_color_sets_rgb_and_single_color_mode(self):
         self.assertEqual(self.changed("color", "#1060A0"), [(5, 1, 0), (6, 0xFF, 0x10), (7, 0, 0x60), (8, 0, 0xA0)])
 
@@ -116,7 +121,7 @@ class SetLight(WriteCase):
 
     def test_bad_value_is_refused_before_writing(self):
         for command, value in (("brightness", "-1"), ("brightness", "5"), ("speed", "5"), ("effect", "19"), ("effect", "abc"),
-                               ("direction", "2"), ("direction", "left"), ("direction", ""),
+                               ("direction", "2"), ("direction", "left"), ("direction", ""), ("trigger-color", "4"),
                                ("color", "fff"), ("color", "gg0000"), ("color", "+10000"), ("color", "ff 00 0")):
             with self.subTest(command=command, value=value):
                 self.assertRefused(f.set_light, command, value)
@@ -246,7 +251,8 @@ class SetTravel(WriteCase):
         before = self.kb.snapshot()
         f.set_travel(self.kb, INFO, "caps", self.backups, press=1.5, release=1.0)
         after = self.kb.snapshot()
-        self.assertEqual({k for k in before if before[k] != after[k]}, {0x38})
+        self.assertEqual({k for k in before if before[k] != after[k]}, {0x38, 0x14})
+        self.assertEqual(f.changes(before[0x14], after[0x14]), [(58, 5, 0)])       # hazır ayar artık "özel"
         self.assertEqual({i // 12 for i, _, _ in f.changes(before[0x38], after[0x38])}, {CAPS})
         self.assertEqual((self.slot()["press"], self.slot()["release"], self.slot()["rt"]), (1.5, 1.0, False))
 
@@ -269,6 +275,48 @@ class SetTravel(WriteCase):
                   {"release": 1.7}, {"rt_press": 0.0}, {"rt_press": 3.1}, {"rt_release": 0.03}):            # RT adımı 0,02
             with self.subTest(v):
                 self.assertRefused(f.set_travel, "caps", **v)
+
+    def test_several_keys_at_once(self):
+        f.set_travel(self.kb, INFO, "a,s", self.backups, press=1.5)
+        self.assertEqual([self.slot(k)["press"] for k in (A, S, CAPS)], [1.5, 1.5, 1.6])
+        f.set_travel(self.kb, INFO, "all", self.backups, press=1.3)
+        self.assertEqual([self.slot(k)["press"] for k in (A, FN, BLANK)], [1.3, 1.3, 1.6])
+
+    def test_dead_zones_and_switch_type(self):
+        f.set_travel(self.kb, INFO, "caps", self.backups, bottom_dead=0.25, top_dead=0.0, switch=0)
+        t = self.slot()
+        self.assertEqual((t["bottom_dead"], t["top_dead"], t["switch"], t["press"]), (0.25, 0.0, 0, 1.6))
+        f.set_travel(self.kb, INFO, "caps", self.backups, switch=1)
+        self.assertEqual((self.slot()["bottom_dead"], self.slot()["switch"]), (0.25, 1))
+        self.kb.frames.clear()
+        for v in ({"bottom_dead": 1.1}, {"bottom_dead": -0.1}, {"top_dead": 1.1}, {"switch": 2}, {"press": 3.3, "bottom_dead": 0.2}):
+            with self.subTest(v):
+                self.assertRefused(f.set_travel, "caps", **v)
+
+    def test_presets_match_the_app(self):
+        f.set_travel_preset(self.kb, INFO, "game", self.backups)
+        get = lambda slot: [self.slot(slot)[k] for k in ("press", "rt", "rt_press", "rt_release", "bottom_dead", "switch")]
+        self.assertEqual((get(A), get(CAPS), get(EQUAL)), ([1.0, True, 0.02, 0.02, 0.1, 1], [1.0, True, 0.1, 0.1, 0.1, 1], [1.5, True, 0.1, 0.1, 0.1, 1]))
+        self.assertEqual(self.kb.areas[0x14][58], 2)
+        self.kb.areas[0x14][63] = 0                               # 0,001 mm adım
+        f.set_travel_preset(self.kb, INFO, "limit", self.backups)
+        self.assertEqual((get(A), get(CAPS)), ([0.5, True, 0.005, 0.005, 0.05, 1], [1.0, True, 0.01, 0.01, 0.05, 1]))
+        f.set_travel_preset(self.kb, INFO, "balance", self.backups)
+        self.assertEqual((get(A), get(CAPS), self.kb.areas[0x14][58]), ([1.0, True, 0.1, 0.1, 0.1, 1],) * 2 + (1,))
+        self.kb.frames.clear()
+        self.assertRefused(f.set_travel_preset, "yok")
+
+    def test_performance_mode_rounds_every_travel_value(self):
+        self.kb.areas[0x14][63] = 0
+        f.set_travel(self.kb, INFO, "caps", self.backups, press=1.507, release=1.0, rt=True, rt_press=0.013, rt_release=0.003, bottom_dead=0.0)
+        f.set_performance(self.kb, INFO, "0.02", self.backups)
+        self.assertEqual(self.slot(), {"press": 1.5, "release": 1.0, "rt": True, "rt_press": 0.02, "rt_release": 0.02, "bottom_dead": 0.0,
+                                       "switch": 1, "top_dead": 0.1})
+        self.assertEqual(self.kb.areas[0x14][63], 3)
+        f.set_performance(self.kb, INFO, "0.005", self.backups)
+        self.assertEqual(self.kb.areas[0x14][63], 1)
+        self.kb.frames.clear()
+        self.assertRefused(f.set_performance, "0.03")
 
     def test_rt_step_follows_performance_mode(self):
         self.kb.areas[0x14][63] = 1               # 0,005 mm
@@ -475,6 +523,27 @@ class KeyMap(WriteCase):
         self.assertEqual(self.kb.snapshot(), before)
 
 
+class Options(WriteCase):
+    def changed(self, name, value):
+        kb = FakeKeyboard()
+        kb.areas[0x14][:] = bytes(64)
+        f.set_option(kb, INFO, name, value, self.backups)
+        return f.changes(bytes(64), kb.areas[0x14])
+
+    def test_each_option_changes_only_its_byte(self):
+        for name, byte in (("winlock", 12), ("6kro", 13), ("wasd-swap", 14), ("mac", 26), ("light-speed", 59), ("anti-mistouch", 61), ("combo-boost", 62)):
+            self.assertEqual(self.changed(name, "on"), [(byte, 0, 1)])
+            self.assertEqual(self.changed(name, "off"), [])
+
+    def test_light_off_time_is_minutes(self):
+        self.assertEqual(self.changed("light-off", "30"), [(23, 0, 0x08), (24, 0, 0x07)])      # 1800 sn
+        self.assertEqual(f.option_value(bytes(23) + b"\x08\x07" + bytes(39), "light-off"), "30")
+
+    def test_bad_options_are_refused_before_writing(self):
+        for name, value in (("yok", "on"), ("winlock", "1"), ("winlock", ""), ("light-off", "0"), ("light-off", "1001"), ("light-off", "x")):
+            self.assertRefused(f.set_option, name, value)
+
+
 class ProfileAndPolling(WriteCase):
     def test_profile_is_one_based_and_one_byte(self):
         f.set_profile(self.kb, INFO, "3", self.backups)
@@ -547,6 +616,11 @@ class Macro(WriteCase):
         area = self.kb.areas[0x1B]
         self.assertEqual((area[:48], area[48:68]), (APP_MACROS[:10] + bytes(38), APP_MACROS[48:68]))
         self.assertEqual([(x[0], f.u16(x, 1)) for x in self.kb.frames], [(0x1C, i * 56) for i in range(37)])
+
+    def test_mouse_buttons_are_encoded_like_the_app(self):
+        self.assertEqual(self.events("a:down", "300ms", "a:up", "1ms", "mouse-left:down", "5ms", "mouse-left:up", "5ms")[2:],
+                         f.parse_macros(APP_MACROS)[2][2:])
+        self.assertEqual(f.macro_words([(5, 2, 0x83), (5, 2, 3)]), ["mouse-right:down", "5ms", "mouse-right:up", "5ms"])
 
     def test_delay_applies_after_the_previous_event(self):
         self.assertEqual(self.events("a:down", "300ms", "a:up", "b", delay=5),
