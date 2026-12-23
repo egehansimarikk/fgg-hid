@@ -8,7 +8,7 @@ Güven işaretleri:
 - **[K]** kaynak kodda açıkça yazıyor, cihazda denenmedi
 - **[Ç]** çıkarım, kullanmadan önce doğrulayın
 
-**Yazma** komutlarından şunlar cihazda denendi [D]: `0x15` (ışık, byte 1–8; polling, byte 45), `0x18` ve `0x3B` (SOCD çifti), `0x1A` (CapsLock'un özel rengi), `0x1C` (makrolar), `0x18` ile CapsLock'a makro atama, `0x31` (profil), `0x39` (travel ve RT). Diğer bütün yazma yapıları [K] düzeyindedir.
+**Yazma** komutlarından şunlar cihazda denendi [D]: `0x15` (ışık, byte 1–8; polling, byte 45), `0x18` ve `0x3B` (SOCD çifti), `0x1A` (CapsLock'un özel rengi), `0x1C` (makrolar), `0x18` ile CapsLock'a makro atama, `0x31` (profil), `0x39` (travel, RT, ölü bölge, switch türü), `0x34` (Fn katmanı), `0x3B` (RS, MT, TGL, END, DKS), `0x15` (byte 10, 12–14, 23–24, 26, 58, 59, 61–63), `0x36` (gir/çık). Burada [D], klavyenin değeri sakladığı ve geri verdiği anlamına gelir; tuşa basınca olan davranış gözlenmedi. Diğer bütün yazma yapıları [K] düzeyindedir.
 
 ## 1. HID bağlantısı
 
@@ -100,14 +100,14 @@ sum = (cmd + addrL + addrH + len + Σdata) & 0xFFFF
 | `0x29` / `0x2A` | get/setMacFnMessage | okuma / yazma | Mac Fn katmanı [384] |
 | `0x2D` / `0x2E` | getLogoSideLightRect / syncLogoSideLightSetting | okuma / yazma | logo ve yan ışık (128 / RGB) |
 | `0x30` / `0x31` | getProFile / setProFile | okuma / yazma | byte 0 = profil 0–2 [okuma ve yazma D] |
-| `0x32` | getFnDefaultMessage | okuma | Fn varsayılanı [384] |
-| `0x33` / `0x34` | get/setFnMessage | okuma / yazma | Fn katmanı [384] [okuma D] |
-| `0x35` | setFnLockList | **okuma** | 256; `[slot, b0, b1, b2]` × 64, `FF FF FF FF` boş. Adı "set" ama okunur |
-| `0x36` | …ButtonSimulationTest | yazma | `01` gir, `00` çık; travel testi |
+| `0x32` | getFnDefaultMessage | okuma | Fn varsayılanı [384] [D] |
+| `0x33` / `0x34` | get/setFnMessage | okuma / yazma | Fn katmanı [384] [okuma ve yazma D] |
+| `0x35` | setFnLockList | **okuma** | 256; `[slot, b0, b1, b2]` × 64, `FF FF FF FF` boş. Adı "set" ama okunur [D] |
+| `0x36` | …ButtonSimulationTest | yazma | `01` gir, `00` çık; travel testi [D: kipe girip çıkma] |
 | `0x37` | …ButtonCalibrationMode | yazma | `01` gir, `00` çık; kalibrasyon |
 | `0x38` / `0x39` | …Read/WriteButtonTravelArea | okuma / yazma | travel alanı [1536], bkz. 3.3 [okuma ve yazma D] |
 | `0x3A` / `0x3B` | …Read/WriteAdvancedKeyStorageArea | okuma / yazma | gelişmiş tuşlar [1024], bkz. 3.4 [okuma ve yazma D] |
-| `0x3C` | getKeyboardVoltage | okuma | 56, byte 0 = voltaj değeri |
+| `0x3C` | getKeyboardVoltage | okuma | 56, byte 0 = voltaj değeri; bu klavye reddeder [D] |
 | `0x46` / `0x47` | get/setTopBarCustomLight | okuma / yazma | üst ışık çubuğu, LED × 3 |
 | `0x80` | syncLedColorCalibration | yazma | LED renk kalibrasyonu |
 | `0xB0` | getFirmwareVersion | okuma | byte 1 = ana, byte 0 = alt sürüm, BCD [D] |
@@ -175,7 +175,7 @@ Ana, Fn, Mac ve Mac Fn katmanlarının hepsi aynı biçimdedir: 128 slot × 3 by
 - Örnekler: A = `10 00 04`, LShift = `10 02 00`, ses aç = `20 E9 00`.
 - `20 xx 20` (usage `0x2000`–`0x20FF`) masaüstü uygulamasının özel tuşlarıdır; klavye bunu Report 3'ten bildirir.
 - Kaynaktaki yorumlarda `VOL_DEC`/`VOL_ADD` açıklamaları ters; değerler HID standardına uygun (`EA` azalt, `E9` artır).
-- Fn tuşunun slotu (`60 01 00`) ve `0x35` listesindeki Fn slotları uygulamada kilitlidir. Aynı korumayı siz de uygulayın.
+- Fn tuşunun slotu (`60 01 00`) ve `0x35` listesindeki Fn slotları uygulamada kilitlidir; `fgg_hid.py` de bunları değiştirmez. Bu klavyede listede slot 57 (Fn+LWin) var [D].
 
 #### Fn işlev kodları (`0x60`, basılı tutmalı hâli `0x62`)
 
@@ -219,7 +219,7 @@ Uygulamanın koyduğu kurallar:
 
 - press + alt deadzone ve release + alt deadzone, en yüksek press değerini aşamaz; aşarsa press/release kısılır.
 - press ve release 0,001 mm adımlıdır. **RT değerlerinin adımı ve en küçük değeri performans moduna bağlıdır** (fonksiyon alanı byte 63): bu cihazda mod 3'te 0,02 mm.
-- Uygulama tek tuş ayarına geçmeden önce travel ön ayarını (fonksiyon alanı byte 58) 0, yani "özel" yapar. `fgg_hid.py` bu byte'a dokunmaz; ön ayar 5 iken yazılan travel değerleri klavyede kaldı [D], ama resmî uygulama ön ayarı hâlâ seçili gösterebilir.
+- Uygulama tek tuş ayarına geçmeden önce travel ön ayarını (fonksiyon alanı byte 58) 0, yani "özel" yapar. `fgg_hid.py` de aynısını yapar.
 - RT press ve release ayrı ayarlanmıyorsa aynı değer ikisine de yazılır.
 - Performans modu değişince travel değerleri yeni adıma yuvarlanıp yeniden yazılır.
 - Switch türleri: `0` 青柠磁轴 (Lime), `1` 白马轴 (White Horse). Switch türünü değiştirirken yalnızca üst 4 biti değiştirin.
@@ -278,6 +278,7 @@ Ofsetler veri alanına göredir. Boyu cihaz bilgisinin 47. byte'ından gelir. [o
 | 5 | renk kipi [D] | 1 = çok renkli, 0 = tek renk |
 | 6–8 | R, G, B [D] | |
 | 9 | hazır renk numarası [D] | 0 = kırmızı, 1 = turuncu (`FF 60 00`) … |
+| 10 | geçiş efektinin renk seti [D: yazma, K: anlam] | 0 pembe→kırmızı, 1 sarı→yeşil, 2 camgöbeği→mavi, 3 yeşil→turuncu→gri |
 | 12 | Win kilidi | 0/1 |
 | 13 | 6KRO | 0 = NKRO, 1 = 6KRO |
 | 14 | WASD ile okları değiştir | 0/1 |
@@ -339,6 +340,8 @@ Efekt numaraları: 0 dalga, 1 bulut, 2 neon, 3 girdap, 4 çiçek, 5 uçuş, 6 ya
 - Bu modelde LED indeksi = slot numarası. Bazı modellerde `0x21` tablosu kullanılır.
 
 ### 3.7 Cihazdan gelen bildirimler (Report 7) [K]
+
+HID tanımlayıcısında Report 7, 2 byte'lık giriş raporudur [D]. Aşağıdaki anlamlar kaynaktan, ölçüm raporları cihazda henüz görülmedi.
 
 Biçim `07 b0 b1`. `b1 = 0x10` ise senkron bildirimidir, `b0` türü verir:
 

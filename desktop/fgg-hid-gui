@@ -1,0 +1,4 @@
+#!/bin/sh
+PYTHONPATH=$(dirname -- "$(readlink -f -- "$0")")/../lib/fgg-hid${PYTHONPATH:+:$PYTHONPATH}
+export PYTHONPATH
+exec python3 -P -m fgg_gui "$@"

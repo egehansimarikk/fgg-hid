@@ -1,6 +1,6 @@
 # fgg-hid: tam sürücü ve masaüstü arayüzü planı
 
-Durum: **onay bekliyor**. Kaynak: FGG HUB 1.2.19 paketi ve 24.12.2026'da klavyeden yapılan salt okuma (MAD 60 V2, firmware 1.19).
+Durum: **onaylandı ve uygulandı** (24.12.2026). Kaynak: FGG HUB 1.2.19 paketi ve 24.12.2026'da klavyeden yapılan salt okuma (MAD 60 V2, firmware 1.19).
 
 ## 1. Amaç
 

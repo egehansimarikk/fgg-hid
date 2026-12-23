@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=fgg-hid
+GenericName=Keyboard settings
+GenericName[tr]=Klavye ayarları
+Comment=Configure the MAD 60 V2 magnetic-switch keyboard
+Comment[tr]=MAD 60 V2 manyetik switch'li klavyeyi ayarla
+Exec=fgg-hid-gui
+Icon=io.github.egehansimarikk.fgg-hid
+Terminal=false
+Categories=Settings;HardwareSettings;GTK;
+Keywords=keyboard;klavye;macro;makro;RGB;rapid trigger;SOCD;
+StartupNotify=true

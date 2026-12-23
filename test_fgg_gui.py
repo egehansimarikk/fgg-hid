@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+import warnings
 import unittest.mock
 
 import fgg_hid as f
@@ -176,6 +177,7 @@ class WindowTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        warnings.filterwarnings("ignore", category=DeprecationWarning, module="gi.events")     # PyGObject'in kendi uyarısı, her turda
         self.kb = GuiKeyboard()
         self.backend = backend.Backend(self.glib.idle_add, opener=lambda: self.kb, backups=pathlib.Path(tmp.name) / "yedek")
         self.window = self.window_module.Window(self.app, self.backend)
@@ -189,16 +191,20 @@ class WindowTest(unittest.TestCase):
         self.backend.close()
         self.settle()
 
+    def turn(self):
+        if not self.loop.iteration(False):
+            time.sleep(0.001)
+
     def settle(self, seconds=0.05):
         end = time.monotonic() + seconds
         while time.monotonic() < end or self.loop.pending():
-            self.loop.iteration(False)
+            self.turn()
 
     def until(self, done, seconds=5):
         end = time.monotonic() + seconds
         while not done():
             self.assertLess(time.monotonic(), end, "beklenen olmadı")
-            self.loop.iteration(False)
+            self.turn()
 
     def open(self, title):
         i = next(i for i, p in enumerate(self.window.pages) if p.title == title)
