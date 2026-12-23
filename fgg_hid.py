@@ -21,6 +21,8 @@ Bağımlılık: yalnızca sistemdeki libhidapi-hidraw (Debian/Ubuntu: libhidapi-
     ./fgg_hid.py macro set 1 lctrl+c 100ms lctrl+v    makro yaz; macro bind caps 1 ile tuşa bağla
     ./fgg_hid.py profile 2    profil, 1-3
     ./fgg_hid.py polling 8k   polling rate, 1k|2k|4k|8k
+    ./fgg_hid.py test         tuş derinliğini canlı göster; calibrate: kalibrasyon (geri alınamaz)
+    ./fgg_hid.py reset fn     varsayılana dön: keys | fn | travel | settings | macros | all
     ./fgg_hid.py restore      yedekleri listele; restore 1 en yenisini geri yükler
     ./fgg_hid.py -v           giden/gelen paketleri göster
     ./fgg_hid.py --selftest   donanımsız kodlayıcı testi
@@ -37,7 +39,9 @@ import fcntl
 import os
 import pathlib
 import re
+import signal
 import sys
+import termios
 import time
 from typing import NamedTuple, Optional
 
@@ -62,6 +66,7 @@ READ_COMMANDS = {GET_DEFAULT_FN_KEYS, GET_FN_LOCKS, GET_DEVICE_INFO, GET_FUNCTIO
 
 SET_FUNCTION, SET_KEYS, SET_PROFILE, SET_TRAVEL, SET_ADVANCED, SET_COLORS = 0x15, 0x18, 0x31, 0x39, 0x3B, 0x1A
 SET_FN_KEYS = 0x34
+TRAVEL_TEST, CALIBRATION = 0x36, 0x37                          # 01 gir, 00 çık; ayar yazmaz
 WRITE_COMMANDS = {SET_FUNCTION, SET_KEYS, SET_FN_KEYS, SET_PROFILE, SET_TRAVEL, SET_ADVANCED, SET_COLORS, SET_MACROS}
 
 # Yazılabilen alanlar: ad -> (okuma, yazma, parse_device_info'daki boy). Sıra yazma sırasıdır: tuşlar, gösterdikleri kayıtlardan sonra.
@@ -110,6 +115,7 @@ OPTIONS = {                                                    # aç/kapa ayarla
     "anti-mistouch": (61, "yanlış basma koruması"),
     "combo-boost": (62, "seri basma iyileştirmesi"),
 }
+CALIBRATED, TRAVEL_TEST_MAX_MM = 0x24, 4.0                     # "bu tuş tamam" raporu; uygulama daha büyük ölçümü atar
 LIGHT_OFF_BYTE, LIGHT_OFF_MAX_MIN = 23, 1000                   # u16 LE, saniye
 
 
@@ -278,6 +284,18 @@ class Keyboard:
             out += self._transact(build_packet(cmd, addr=len(out), length=n), timeout)[:n]
         return bytes(out)
 
+    @contextlib.contextmanager
+    def measuring(self, cmd):
+        """Canlı test ya da kalibrasyon kipi; hata, Ctrl+C ve SIGTERM dahil her yoldan çıkışta kapatılır."""
+        if cmd not in (TRAVEL_TEST, CALIBRATION):
+            raise ValueError(f"0x{cmd:02x} bir ölçüm kipi değil")
+        self.events.clear()
+        try:
+            self._transact(build_packet(cmd, b"\1"), 5.0)
+            yield
+        finally:
+            self._transact(build_packet(cmd, b"\0"), 5.0)
+
     def write(self, cmd, data, timeout=5.0):
         """Alanı bütün olarak, uygulamanın yaptığı gibi 56'lık parçalarla yazar."""
         if cmd not in WRITE_COMMANDS:
@@ -329,6 +347,46 @@ def parse_travel_slot(s, step):
     if len(s) > 10:
         out["top_dead"] = u16(s, 10) * step
     return {k: round(v, 4) if isinstance(v, float) else v for k, v in out.items()}
+
+
+class Meter:
+    """Report 7 ölçümlerini birleştirir: aynı tuşun art arda iki raporu, değerin alt ve üst yarısıdır."""
+
+    def __init__(self):
+        self.pending = None                                       # (slot, alt yarı)
+
+    def _join(self, slot, part, bits):
+        if self.pending is None or self.pending[0] != slot:
+            self.pending = slot, part
+            return None
+        low, self.pending = self.pending[1], None
+        return part << bits | low
+
+
+class TravelMeter(Meter):
+    def __init__(self, step_mm):
+        super().__init__()
+        self.step = step_mm
+
+    def feed(self, slot, byte):
+        """("travel", slot, mm) ya da None."""
+        if not byte & 0x40:
+            return None
+        raw = self._join(slot, byte & 0x3F, 6)
+        mm = None if raw is None else round(raw * self.step, 4)
+        return None if mm is None or mm > TRAVEL_TEST_MAX_MM else ("travel", slot, mm)
+
+
+class CalibrationMeter(Meter):
+    def feed(self, slot, byte):
+        """("adc", slot, değer), ("done", slot, None) ya da None."""
+        if byte == CALIBRATED:
+            return "done", slot, None
+        if not byte & 0xC0:
+            return None
+        bits = 7 if byte & 0x80 else 6
+        adc = self._join(slot, byte & (1 << bits) - 1, bits)
+        return None if adc is None else ("adc", slot, adc)
 
 
 # Ad -> (modifier maskesi, HID usage)
@@ -1178,6 +1236,92 @@ def set_key_colors(kb, info, assignments, backups):
     return commit(kb, info, "keycolor " + " ".join(assignments), [("colors", old, bytes(new))], backups)
 
 
+RESETS = {"keys": "ana katman ve gelişmiş tuşlar", "fn": "Fn katmanı", "travel": "tetikleme, RT, deadzone, switch türü",
+          "settings": "ışık, polling ve cihaz ayarları", "macros": "bütün makrolar", "all": "hepsi"}
+
+
+def reset_settings(kb, info, names, backups):
+    """Seçilen bölümleri klavyenin bildirdiği fabrika değerleriyle yazar. Fabrika ayarı komutundan (0x20) farkı: yedekli ve geri alınabilir.
+
+    Özel tuş renklerinin (0x19) fabrika değerini veren bir komut yok, onlara dokunulmaz.
+    """
+    if not names or not set(names) <= RESETS.keys():
+        raise ProtocolError("sıfırlanacak bölüm " + ", ".join(RESETS) + " olmalı")
+    parts = set(RESETS) if "all" in names else set(names)
+    now = {name: read_area(kb, info, name) for name in ("function", "travel", "advanced", "macros", "keys", "fn_keys")}
+    after = dict(now)
+    default_function = kb.read(GET_DEFAULT_FUNCTION, info["function_bytes"])
+    if "settings" in parts:
+        after["function"] = patched(default_function, {i: now["function"][i] for i in (DYNAMIC_LIGHTING_BYTE, PRESET_BYTE)})
+    if "travel" in parts:
+        after["function"] = patched(after["function"], {PRESET_BYTE: default_function[PRESET_BYTE]})
+        after["travel"] = default_travel_slot(info) * (len(now["travel"]) // info["travel_slot_bytes"])
+    if "keys" in parts:
+        after |= {"advanced": bytes(len(now["advanced"])), "keys": kb.read(GET_DEFAULT_KEYS, info["keymap_bytes"])}
+    if "fn" in parts:
+        after["fn_keys"] = kb.read(GET_DEFAULT_FN_KEYS, info["keymap_bytes"])
+    if "macros" in parts:
+        if macro_bindings(after["keys"]) or macro_bindings(after["fn_keys"]):
+            raise ProtocolError("bazı tuşlar makrolara bağlı; keys ve fn bölümlerini de sıfırlayın ya da tuşları ayırın")
+        after["macros"] = bytes(len(now["macros"]))
+    return commit(kb, info, "varsayılana dönüş: " + ", ".join(names), [(name, now[name], after[name]) for name in AREAS if name in now], backups)
+
+
+@contextlib.contextmanager
+def quiet_terminal():
+    """Ölçerken basılan tuşlar ekrana yazılmasın ve çıkınca kabuğa komut olarak gitmesin."""
+    if not sys.stdin.isatty():
+        yield
+        return
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    quiet = termios.tcgetattr(fd)
+    quiet[3] &= ~(termios.ECHO | termios.ICANON)
+    termios.tcsetattr(fd, termios.TCSADRAIN, quiet)
+    try:
+        yield
+    finally:
+        termios.tcsetattr(fd, termios.TCSAFLUSH, saved)           # bekleyen tuşları da siler
+
+
+def slot_names(kb, info):
+    default = kb.read(GET_DEFAULT_KEYS, info["keymap_bytes"])
+    return {i: "fn" if default[i * 3:i * 3 + 3] == FN_KEY else key_name(*default[i * 3 + 1:i * 3 + 3]) or f"slot {i}" for i in key_slots(default)}
+
+
+def live_test(kb, info, seconds=None):
+    """Basılan tuşların derinliğini yazar."""
+    names, meter, deepest = slot_names(kb, info), TravelMeter(info["step_mm"]), {}
+    end = None if seconds is None else time.monotonic() + seconds
+    print("\ntuşlara basın, derinlik canlı yazılır (Ctrl+C ile çık)", flush=True)
+    with quiet_terminal(), kb.measuring(TRAVEL_TEST):
+        while end is None or time.monotonic() < end:
+            if (event := kb.read_event(0.2)) and (m := meter.feed(*event)):
+                _, slot, mm = m
+                deepest[slot] = max(mm, deepest.get(slot, 0))
+                bar = "█" * round(mm / info["max_travel_mm"] * 40)
+                print(f"\r  {names.get(slot, slot):<10} {mm:5.3f} mm  en derin {deepest[slot]:5.3f}  {bar:<40}", end="", flush=True)
+    print()
+
+
+def calibrate(kb, info):
+    print("""
+KALİBRASYON klavyenin sakladığı ölçüm değerlerini değiştirir. Eski değerleri okuyan bir komut
+bilinmiyor: YEDEKLENEMEZ ve GERİ ALINAMAZ. Yarım kalırsa bazı tuşlar yanlış algılanabilir.
+
+Her tuşu sırayla sonuna kadar basın, dipte bekletin (hafifçe oynatabilirsiniz), "tamam" yazınca bırakın.
+Her tuş için 2-3 kez yineleyin; aşırı kuvvet uygulamayın.""")
+    if not sys.stdin.isatty() or input("\nBaşlamak için KALIBRE yazın: ").strip() != "KALIBRE":
+        raise ProtocolError("kalibrasyon başlatılmadı")
+    names, meter = slot_names(kb, info), CalibrationMeter()
+    missing = dict(names)
+    with quiet_terminal(), kb.measuring(CALIBRATION):
+        while missing:
+            if (event := kb.read_event(0.2)) and (m := meter.feed(*event)) and m[0] == "done" and missing.pop(m[1], None):
+                print(f"  {names[m[1]]} tamam, kalan {len(missing)}" + (": " + " ".join(missing.values()) if len(missing) <= 10 else ""), flush=True)
+        print("bütün tuşlar tamam, kaydediliyor")
+
+
 class Backup(NamedTuple):
     id: str                       # zaman damgası; aynı işlemin dosyaları aynı damgayı taşır
     profile: Optional[int]        # 1-3, eski adlı dosyalarda bilinmiyor
@@ -1333,6 +1477,11 @@ def parse_args():
     p.add_argument("--key", dest="outputs", action="append", required=True, metavar="TUŞ=ARALIK", help="1-4: 1'de basar 4'te bırakır; 1,3: iki dokunuş")
     p = add("advanced", "gelişmiş tuşları listele ya da birini kaldır")
     p.add_argument("clear", nargs="?", metavar="TUŞ", help="bu tuştaki gelişmiş ayarı kaldır")
+    add("test", "tuş derinliğini canlı göster; hiçbir ayar yazmaz").add_argument("--seconds", type=float, help="bu kadar saniye sonra çık")
+    add("test-off", "klavye test ya da kalibrasyon kipinde kaldıysa çıkar")
+    add("calibrate", "manyetik switch kalibrasyonu; onay ister, geri alınamaz")
+    add("reset", "varsayılana dön (yedeklenir, restore ile geri alınır)").add_argument("parts", nargs="+", metavar="BÖLÜM", choices=RESETS,
+        help="; ".join(f"{k}: {v}" for k, v in RESETS.items()))
     p = add("macro", "makroları listele, yaz, sil; bir tuşa bağla")
     macro = p.add_subparsers(dest="action", metavar="işlem")
     sub_add = lambda name, text: macro.add_parser(name, help=text, description=text, parents=[common])
@@ -1378,6 +1527,16 @@ def run(kb, info, a):
         return set_performance(kb, info, a.value, backups)
     elif a.command == "set":
         return set_option(kb, info, a.name, a.value or "", backups) if a.name else show_options(kb, info)
+    elif a.command == "test":
+        live_test(kb, info, a.seconds)
+    elif a.command == "test-off":
+        for mode in (TRAVEL_TEST, CALIBRATION):
+            kb._transact(build_packet(mode, b"\0"), 5.0)
+        print("\ntest ve kalibrasyon kipleri kapatıldı")
+    elif a.command == "calibrate":
+        calibrate(kb, info)
+    elif a.command == "reset":
+        return reset_settings(kb, info, a.parts, backups)
     elif a.command == "map":
         if a.key is None:
             return show_keymap(kb, info)
@@ -1421,6 +1580,7 @@ def main():
     a = parse_args()
     if a.selftest:
         return selftest()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))       # ölçüm kipinden çıkış kodu çalışsın
     try:
         with Keyboard(pid=getattr(a, "pid", PID), verbose=getattr(a, "verbose", False)) as kb:
             # watch yalnız okur ve uzun sürer; kilidi tutarsa öbür programları bekletir

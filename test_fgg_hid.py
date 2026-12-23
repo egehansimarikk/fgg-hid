@@ -12,6 +12,7 @@ import unittest.mock
 import fgg_hid as f
 
 FUNCTION = bytes.fromhex("0004030200" "01ff000000") + bytes(range(10, 58)) + bytes([5, 0, 0, 1, 1, 3])
+DEFAULT_FUNCTION = bytes([0, 0, 4, 2]) + bytes(53) + bytes([1, 0, 0, 0, 1, 1, 3])      # byte 57: dynamic lighting
 INFO = {"product_id": f.PID, "function_bytes": 64, "keymap_bytes": 384, "travel_bytes": 1536, "travel_slot_bytes": 12,
         "advanced_bytes": 1024, "macro_bytes": 2048, "light_level_max": 4, "light_speed_max": 4, "step_mm": 0.001,
         "actuation_range_mm": (0.1, 3.4), "rt_range_mm": (0.001, 3.0), "bottom_deadzone_max_mm": 1.0,
@@ -45,12 +46,16 @@ class FakeKeyboard(f.Keyboard):
         self.areas = {0x14: bytearray(FUNCTION), 0x16: keymap(), 0x17: keymap(), 0x30: bytearray(64),
                       0x38: bytearray(SLOT * 128), 0x3A: bytearray(1024), 0x19: bytearray(b"\x01\x02\x03" * 128),
                       0x1B: bytearray(2048), 0x32: fn_keymap(), 0x33: fn_keymap(),
-                      0x35: bytearray([D, 0x60, 0x04, 0x00] + [0xFF] * 252)}
+                      0x23: bytearray(DEFAULT_FUNCTION), 0x35: bytearray([D, 0x60, 0x04, 0x00] + [0xFF] * 252)}
+        self.modes, self.events = [], collections.deque()
         self.frames, self.corrupt, self.fail_on = [], corrupt, fail_on     # hatalar yalnız bir kez olur
 
     def _transact(self, frame, timeout):
         cmd, addr, length = frame[0], f.u16(frame, 1), frame[3]
         assert f.u16(frame, 4) == f.checksum(frame[:4] + frame[7:])
+        if cmd in (0x36, 0x37):
+            self.modes.append((cmd, frame[7:]))
+            return bytes(f.CHUNK)
         area = self.areas[self.AREAS.get(cmd, cmd)]
         if cmd in self.AREAS:
             self.frames.append(frame)
@@ -521,6 +526,83 @@ class KeyMap(WriteCase):
         self.map({"a": "esc"}, "fn")
         f.restore(self.kb, INFO, "1", self.backups)
         self.assertEqual(self.kb.snapshot(), before)
+
+
+class Measuring(unittest.TestCase):
+    def feed(self, meter, *events):
+        return [m for e in events if (m := meter.feed(*e))]
+
+    def test_travel_comes_in_two_halves(self):
+        # 1,234 mm = 0b10011_010010
+        self.assertEqual(self.feed(f.TravelMeter(0.001), (CAPS, 0x40 | 0b010010), (CAPS, 0x40 | 0b10011)), [("travel", CAPS, 1.234)])
+
+    def test_sync_marks_other_bits_and_impossible_values_are_dropped(self):
+        meter = f.TravelMeter(0.001)
+        self.assertEqual(self.feed(meter, (CAPS, 0x40), (0, 0x10), (CAPS, 0x24), (CAPS, 0x40 | 1)), [("travel", CAPS, 0.064)])
+        self.assertEqual(self.feed(meter, (CAPS, 0x7F), (CAPS, 0x7F)), [])           # 4,095 mm
+
+    def test_half_of_another_key_starts_over(self):
+        self.assertEqual(self.feed(f.TravelMeter(0.001), (CAPS, 0x41), (A, 0x42), (A, 0x40)), [("travel", A, 0.002)])
+
+    def test_calibration_reports_adc_and_finished_keys(self):
+        self.assertEqual(self.feed(f.CalibrationMeter(), (A, 0x80 | 5), (A, 0x80 | 2), (S, 0x41), (S, 0x42), (A, 0x24)),
+                         [("adc", A, 2 << 7 | 5), ("adc", S, 2 << 6 | 1), ("done", A, None)])
+
+    def test_mode_is_always_left(self):
+        kb = FakeKeyboard()
+        kb.events.append((1, 0x41))                              # önceki ölçümden kalan
+        with self.assertRaises(KeyboardInterrupt), kb.measuring(f.TRAVEL_TEST):
+            self.assertEqual((kb.modes, len(kb.events)), ([(0x36, b"\1")], 0))
+            raise KeyboardInterrupt
+        self.assertEqual(kb.modes[-1], (0x36, b"\0"))
+        with self.assertRaises(ValueError), kb.measuring(0x20):
+            pass
+
+
+class Reset(WriteCase):
+    def reset(self, *names):
+        before = self.kb.snapshot()
+        f.reset_settings(self.kb, INFO, names, self.backups)
+        after = self.kb.snapshot()
+        return {k for k in before if before[k] != after[k]}
+
+    def customize(self):
+        f.set_socd(self.kb, INFO, "a", "d", self.backups)
+        f.set_macro(self.kb, INFO, 1, ["b"], self.backups)
+        f.bind_macro(self.kb, INFO, "caps", 1, self.backups)
+        f.bind_macro(self.kb, INFO, "caps", 1, self.backups, layer="fn")
+        f.set_keys(self.kb, INFO, {"s": "esc"}, self.backups)
+        f.set_travel(self.kb, INFO, "caps", self.backups, press=1.5)
+        self.kb.frames.clear()
+
+    def test_each_part_touches_only_its_areas(self):
+        for name, areas in (("keys", {0x17, 0x3A}), ("fn", {0x33}), ("travel", {0x38}), ("settings", {0x14})):
+            self.kb = FakeKeyboard()
+            self.customize()
+            self.assertEqual(self.reset(name), areas, name)
+
+    def test_all_returns_to_the_factory_values(self):
+        self.customize()
+        self.reset("all")
+        a = self.kb.areas
+        self.assertEqual((a[0x17], a[0x33], a[0x3A], a[0x1B]), (keymap(), fn_keymap(), bytes(1024), bytes(2048)))
+        self.assertEqual(f.parse_travel_slot(a[0x38][:12], 0.001), {"press": 1.5, "release": 1.5, "rt": False, "rt_press": 1.0, "rt_release": 1.0,
+                                                                    "bottom_dead": 0.3, "switch": 1, "top_dead": 0.1})
+        self.assertEqual(f.changes(DEFAULT_FUNCTION, a[0x14]), [(57, 1, FUNCTION[57])])     # klavyeyi yeniden bağlayan ayar kalır
+
+    def test_one_restore_undoes_a_full_reset(self):
+        self.customize()
+        before = self.kb.snapshot()
+        self.reset("all")
+        f.restore(self.kb, INFO, "1", self.backups)
+        self.assertEqual(self.kb.snapshot(), before)
+
+    def test_bound_macros_are_not_erased_alone(self):
+        self.customize()
+        self.assertRefused(f.reset_settings, ["macros"])
+        self.assertRefused(f.reset_settings, ["macros", "keys"])      # Fn katmanında hâlâ bağlı
+        self.assertRefused(f.reset_settings, ["yok"])
+        self.assertRefused(f.reset_settings, [])
 
 
 class Options(WriteCase):
